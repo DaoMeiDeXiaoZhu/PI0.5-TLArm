@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Convert dual-arm UMI HDF5 episodes to absolute EEF LeRobot v3 data.
+
+The source HDF5 contract is::
+
+    joint    = left_j1..left_j7, left_gripper, right_j1..right_j7, right_gripper
+    eef_pose = left_xyz_rpy, left_gripper, right_xyz_rpy, right_gripper
+
+The output contract is absolute pose-to-pose control:
+
+    observation.state = current left/right xyz + quaternion(wxyz) + gripper
+    action            = next-frame left/right xyz + quaternion(wxyz) + gripper
+
+The existing joint-target converter is intentionally left unchanged. Video
+decoding for the three camera streams runs concurrently, while LeRobot frame
+writing remains ordered and uses its own configurable image writer threads.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import shutil
+import sys
+import tempfile
+from typing import Any
+
+
+COMBINED_PYTHON = "/home/ubuntu/miniconda3/envs/tl_lerobot/bin/python"
+REQUIRED_LD_DIR = "/home/ubuntu/miniconda3/envs/tcb705/lib"
+BASE_DIR = Path(__file__).resolve().parent
+PIPELINE_ROOT = BASE_DIR.parents[3]
+LEROBOT_SRC_DIR = PIPELINE_ROOT / "code" / "lerobot" / "src"
+ROS_DISTRO = os.environ.get("SPACEMOUSE_ROS_DISTRO") or os.environ.get("ROS_DISTRO") or "jazzy"
+ROS_LIB_DIR = Path(f"/opt/ros/{ROS_DISTRO}") / "lib"
+
+
+def ensure_runtime() -> None:
+    current_python = os.path.realpath(sys.executable)
+    target_python = os.path.realpath(COMBINED_PYTHON)
+    current_ld = os.environ.get("LD_LIBRARY_PATH", "")
+    required = [REQUIRED_LD_DIR]
+    if ROS_LIB_DIR.is_dir():
+        required.append(str(ROS_LIB_DIR))
+    if current_python == target_python and all(path in current_ld for path in required):
+        return
+    if not os.path.exists(COMBINED_PYTHON):
+        return
+    env = os.environ.copy()
+    parts = [part for part in current_ld.split(":") if part]
+    env["LD_LIBRARY_PATH"] = ":".join([path for path in required if path not in parts] + parts)
+    env.pop("PYTHONHOME", None)
+    env.pop("PYTHONPATH", None)
+    os.execvpe(COMBINED_PYTHON, [COMBINED_PYTHON, *sys.argv], env)
+
+
+ensure_runtime()
+if LEROBOT_SRC_DIR.is_dir() and str(LEROBOT_SRC_DIR) not in sys.path:
+    sys.path.insert(0, str(LEROBOT_SRC_DIR))
+
+import cv2  # noqa: E402
+import h5py  # noqa: E402
+import numpy as np  # noqa: E402
+from scipy.spatial.transform import Rotation  # noqa: E402
+from lerobot.configs.video import VideoEncoderConfig  # noqa: E402
+from lerobot.datasets.lerobot_dataset import LeRobotDataset  # noqa: E402
+from lerobot.utils.constants import ACTION, OBS_STATE  # noqa: E402
+
+
+# OpenCV's internal pool plus our stream pool would oversubscribe the CPU.
+cv2.setNumThreads(1)
+
+PIPELINE_VERSION = "tcb705-umi-dual-hdf5-eef-quaternion-wxyz-state16-v1"
+ROBOT_TYPE = "tcb705_dual_eef"
+FPS = 30
+TASK = "fold clothes"
+DATASET_DIR = BASE_DIR / "pika_data"
+DATASET_ROOT = PIPELINE_ROOT / "data" / "lerobot_v3" / "dual_arm_fold_clothes_eef_quaternion_state16"
+DATASET_REPO_ID = "local/tcb705_dual_fold_clothes_eef_quaternion_state16"
+
+IMAGE_SHAPE = (480, 640, 3)
+IMAGE_NAMES = ["height", "width", "channels"]
+TIMING_NAMES = ["sample_interval_ms", "source_frame_index", "next_source_frame_index"]
+JOINT_NAMES = [f"left_j{index}_rad" for index in range(1, 8)] + [
+    f"right_j{index}_rad" for index in range(1, 8)
+]
+GRIPPER_NAMES = ["left_raw_opening", "right_raw_opening"]
+
+JOINT_KEY = "joint"
+EEF_KEY = "eef_pose"
+TASK_KEY = "language_instruction"
+CAMERA_VIDEO_KEYS = {
+    "global": "cameraColor/global_camera",
+    "left_wrist": "cameraColor/left_wrist_camera",
+    "right_wrist": "cameraColor/right_wrist_camera",
+}
+OUTPUT_IMAGE_KEYS = {name: f"observation.images.{name}" for name in CAMERA_VIDEO_KEYS}
+
+LEFT_EEF_NAMES = [
+    "left_x_m", "left_y_m", "left_z_m", "left_qw", "left_qx", "left_qy", "left_qz", "left_gripper_opening"
+]
+RIGHT_EEF_NAMES = [
+    "right_x_m", "right_y_m", "right_z_m", "right_qw", "right_qx", "right_qy", "right_qz", "right_gripper_opening"
+]
+STATE_NAMES = LEFT_EEF_NAMES + RIGHT_EEF_NAMES
+ACTION_NAMES = [f"target_{name}" for name in STATE_NAMES]
+EEF_RPY_NAMES = [
+    "left_x_m", "left_y_m", "left_z_m", "left_roll_rad", "left_pitch_rad", "left_yaw_rad",
+    "right_x_m", "right_y_m", "right_z_m", "right_roll_rad", "right_pitch_rad", "right_yaw_rad",
+]
+EEF_QUAT_NAMES = ["left_qw", "left_qx", "left_qy", "left_qz", "right_qw", "right_qx", "right_qy", "right_qz"]
+CropBox = tuple[int, int, int, int]
+ImageShape = tuple[int, int, int]
+
+
+def features(image_shapes: dict[str, ImageShape]) -> dict[str, dict[str, Any]]:
+    return {
+        OBS_STATE: {"dtype": "float32", "shape": (16,), "names": STATE_NAMES},
+        ACTION: {"dtype": "float32", "shape": (16,), "names": ACTION_NAMES},
+        OUTPUT_IMAGE_KEYS["global"]: {"dtype": "video", "shape": image_shapes["global"], "names": IMAGE_NAMES},
+        OUTPUT_IMAGE_KEYS["left_wrist"]: {"dtype": "video", "shape": image_shapes["left_wrist"], "names": IMAGE_NAMES},
+        OUTPUT_IMAGE_KEYS["right_wrist"]: {"dtype": "video", "shape": image_shapes["right_wrist"], "names": IMAGE_NAMES},
+        "debug.joints_rad": {"dtype": "float32", "shape": (14,), "names": JOINT_NAMES},
+        "debug.next_joints_rad": {"dtype": "float32", "shape": (14,), "names": JOINT_NAMES},
+        "debug.eef_pose_rpy": {"dtype": "float32", "shape": (12,), "names": EEF_RPY_NAMES},
+        "debug.next_eef_pose_rpy": {"dtype": "float32", "shape": (12,), "names": EEF_RPY_NAMES},
+        "debug.eef_quat_wxyz": {"dtype": "float32", "shape": (8,), "names": EEF_QUAT_NAMES},
+        "debug.next_eef_quat_wxyz": {"dtype": "float32", "shape": (8,), "names": EEF_QUAT_NAMES},
+        "debug.gripper_raw": {"dtype": "float32", "shape": (2,), "names": GRIPPER_NAMES},
+        "debug.next_gripper_raw": {"dtype": "float32", "shape": (2,), "names": GRIPPER_NAMES},
+        "debug.gripper_smooth_raw": {"dtype": "float32", "shape": (2,), "names": GRIPPER_NAMES},
+        "debug.next_gripper_smooth_raw": {"dtype": "float32", "shape": (2,), "names": GRIPPER_NAMES},
+        "debug.timing": {"dtype": "float32", "shape": (3,), "names": TIMING_NAMES},
+    }
+
+
+class EpisodeWriter:
+    def __init__(
+        self,
+        root: Path,
+        repo_id: str,
+        image_shapes: dict[str, ImageShape],
+        image_writer_processes: int,
+        image_writer_threads: int,
+        camera_encoder: VideoEncoderConfig,
+    ):
+        info_path = root / "meta" / "info.json"
+        if not root.exists() or not info_path.exists():
+            if root.exists():
+                if any(root.iterdir()):
+                    raise RuntimeError(
+                        f"Existing dataset root is not a valid LeRobot dataset: {root}; "
+                        f"missing {info_path}. Use a new --dataset-root."
+                    )
+                shutil.rmtree(root)
+            self.dataset = LeRobotDataset.create(
+                repo_id=repo_id,
+                fps=FPS,
+                root=root,
+                robot_type=ROBOT_TYPE,
+                features=features(image_shapes),
+                use_videos=True,
+                image_writer_processes=image_writer_processes,
+                image_writer_threads=image_writer_threads,
+                camera_encoder=camera_encoder,
+            )
+        else:
+            self.dataset = LeRobotDataset.resume(
+                repo_id=repo_id,
+                root=root,
+                image_writer_processes=image_writer_processes,
+                image_writer_threads=image_writer_threads,
+            )
+            if int(self.dataset.meta.fps) != FPS:
+                raise RuntimeError(f"Existing dataset fps={self.dataset.meta.fps}, expected {FPS}")
+            existing = self.dataset.meta.features
+            for key in (OBS_STATE, ACTION):
+                if tuple(existing[key]["shape"]) != (16,) or list(existing[key]["names"]) != (
+                    STATE_NAMES if key == OBS_STATE else ACTION_NAMES
+                ):
+                    raise RuntimeError(f"Existing dataset {key} is not the EEF quaternion state16 contract: {root}")
+        self.count = 0
+
+    @property
+    def total_episodes(self) -> int:
+        return int(self.dataset.meta.total_episodes)
+
+    def add_frame(self, frame: dict[str, Any]) -> None:
+        self.dataset.add_frame(frame)
+        self.count += 1
+
+    def save_episode(self) -> None:
+        if self.count:
+            self.dataset.save_episode()
+        self.count = 0
+
+    def discard_episode(self) -> None:
+        if self.count:
+            self.dataset.clear_episode_buffer(delete_images=True)
+        self.count = 0
+
+    def close(self) -> None:
+        if self.count:
+            self.discard_episode()
+        self.dataset.finalize()
+
+
+def hdf5_scalar_to_string(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    if isinstance(value, np.ndarray):
+        if value.shape == ():
+            return hdf5_scalar_to_string(value.item())
+        if value.size == 1:
+            return hdf5_scalar_to_string(value.reshape(-1)[0])
+    return str(value)
+
+
+def crop_and_resize_frame(frame_rgb: np.ndarray, crop: CropBox | None, image_shape: ImageShape) -> np.ndarray:
+    if crop is not None:
+        x, y, width, height = crop
+        frame_height, frame_width = frame_rgb.shape[:2]
+        x0 = max(0, min(int(x), frame_width - 1))
+        y0 = max(0, min(int(y), frame_height - 1))
+        x1 = max(x0 + 1, min(x0 + int(width), frame_width))
+        y1 = max(y0 + 1, min(y0 + int(height), frame_height))
+        frame_rgb = frame_rgb[y0:y1, x0:x1]
+    if frame_rgb.shape != image_shape:
+        frame_rgb = cv2.resize(frame_rgb, (image_shape[1], image_shape[0]), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(frame_rgb, dtype=np.uint8)
+
+
+def decode_base64_video(video_b64: str, image_shape: ImageShape, crop: CropBox | None) -> list[np.ndarray]:
+    if "," in video_b64:
+        video_b64 = video_b64.split(",", 1)[1]
+    video_binary = base64.b64decode(video_b64)
+    temp_path = None
+    frames: list[np.ndarray] = []
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp4", delete=False) as temp_video:
+            temp_video.write(video_binary)
+            temp_path = temp_video.name
+        cap = cv2.VideoCapture(temp_path)
+        if not cap.isOpened():
+            raise RuntimeError("failed to open decoded HDF5 video")
+        while True:
+            ok, frame_bgr = cap.read()
+            if not ok:
+                break
+            frame_rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+            frames.append(crop_and_resize_frame(frame_rgb, crop, image_shape))
+        cap.release()
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.remove(temp_path)
+    if not frames:
+        raise RuntimeError("decoded HDF5 video contains no frames")
+    return frames
+
+
+def read_videos_parallel(
+    h5: h5py.File,
+    allow_missing: bool,
+    fallback_count: int,
+    image_shapes: dict[str, ImageShape],
+    crops: dict[str, CropBox | None],
+    decode_workers: int,
+) -> dict[str, list[np.ndarray]]:
+    payloads: dict[str, str | None] = {}
+    for name, key in CAMERA_VIDEO_KEYS.items():
+        if key not in h5:
+            if not allow_missing:
+                raise RuntimeError(f"missing HDF5 video key: {key}")
+            payloads[name] = None
+        else:
+            payloads[name] = hdf5_scalar_to_string(h5[key][()])
+
+    def decode_one(name: str) -> list[np.ndarray]:
+        payload = payloads[name]
+        if payload is None:
+            return [np.zeros(image_shapes[name], dtype=np.uint8) for _ in range(fallback_count)]
+        return decode_base64_video(payload, image_shapes[name], crops.get(name))
+
+    with ThreadPoolExecutor(max_workers=max(1, decode_workers), thread_name_prefix="hdf5-video") as pool:
+        futures = {name: pool.submit(decode_one, name) for name in CAMERA_VIDEO_KEYS}
+        return {name: futures[name].result() for name in CAMERA_VIDEO_KEYS}
+
+
+def read_task(h5: h5py.File, fallback: str, override: str | None) -> str:
+    if override is not None:
+        return override
+    if TASK_KEY not in h5:
+        return fallback
+    value = hdf5_scalar_to_string(h5[TASK_KEY][()]).strip()
+    return value or fallback
+
+
+def median_filter_1d(values: np.ndarray, window: int) -> np.ndarray:
+    if window <= 1:
+        return values.astype(np.float32)
+    if window % 2 == 0:
+        raise ValueError("gripper median window must be odd")
+    radius = window // 2
+    padded = np.pad(values.astype(np.float32), (radius, radius), mode="edge")
+    filtered = np.empty_like(values, dtype=np.float32)
+    for index in range(len(values)):
+        filtered[index] = float(np.median(padded[index : index + window]))
+    return filtered
+
+
+def smooth_gripper_raw(values: np.ndarray, median_window: int, max_step_raw: float, lowpass_alpha: float) -> np.ndarray:
+    if values.ndim != 1:
+        raise ValueError(f"expected 1D gripper raw values, got {values.shape}")
+    if len(values) == 0:
+        return values.astype(np.float32)
+    if not 0.0 <= lowpass_alpha <= 1.0:
+        raise ValueError("--gripper-lowpass-alpha must be in [0, 1]")
+    values = np.nan_to_num(values.astype(np.float32), nan=float(values[0]), posinf=0.0, neginf=0.0)
+    values = median_filter_1d(values, median_window)
+    if max_step_raw > 0:
+        limited = values.copy()
+        for index in range(1, len(limited)):
+            limited[index] = limited[index - 1] + float(
+                np.clip(values[index] - limited[index - 1], -max_step_raw, max_step_raw)
+            )
+        values = limited
+    if 0.0 < lowpass_alpha < 1.0:
+        filtered = values.copy()
+        for index in range(1, len(filtered)):
+            filtered[index] = lowpass_alpha * values[index] + (1.0 - lowpass_alpha) * filtered[index - 1]
+        values = filtered
+    return values.astype(np.float32)
+
+
+def normalize_gripper_opening(values: np.ndarray, closed_raw: float, open_raw: float) -> np.ndarray:
+    denom = float(open_raw) - float(closed_raw)
+    if abs(denom) < 1.0e-9:
+        opening = values.astype(np.float32)
+    else:
+        opening = (values.astype(np.float32) - float(closed_raw)) / denom
+    return np.clip(opening, 0.0, 1.0).astype(np.float32)
+
+
+def hdf5_paths(dataset_dir: Path, selected: list[int] | None, explicit: list[str] | None) -> list[Path]:
+    if explicit:
+        return [Path(path).expanduser().resolve() for path in explicit]
+    if selected is not None:
+        paths: list[Path] = []
+        for index in selected:
+            direct = dataset_dir / f"episode{index}" / "data.hdf5"
+            if direct.exists():
+                paths.append(direct)
+            else:
+                paths.extend(dataset_dir.rglob(f"episode{index}/data.hdf5"))
+        return sorted(set(paths), key=str)
+    paths = [
+        episode / "data.hdf5"
+        for episode in dataset_dir.iterdir()
+        if episode.is_dir() and episode.name.startswith("episode")
+        and episode.name.removeprefix("episode").isdigit()
+        and (episode / "data.hdf5").exists()
+    ] if dataset_dir.is_dir() else []
+    if not paths and dataset_dir.exists():
+        paths = [path for path in dataset_dir.rglob("episode*/data.hdf5") if path.parent.name[7:].isdigit()]
+    return sorted(paths, key=str)
+
+
+def parse_crop_box(value: str | None) -> CropBox | None:
+    if value is None or not str(value).strip():
+        return None
+    parts = [int(part.strip()) for part in str(value).replace("x", ",").split(",") if part.strip()]
+    if len(parts) != 4 or parts[0] < 0 or parts[1] < 0 or parts[2] <= 0 or parts[3] <= 0:
+        raise ValueError("crop box must be x,y,width,height with x/y>=0 and width/height>0")
+    return tuple(parts)  # type: ignore[return-value]
+
+
+def parse_image_shape(value: str) -> ImageShape:
+    nums = [int(part.strip()) for part in value.lower().replace("x", ",").split(",") if part.strip()]
+    if len(nums) == 2:
+        nums.append(3)
+    if len(nums) != 3 or nums[0] <= 0 or nums[1] <= 0 or nums[2] != 3:
+        raise ValueError("image shape must be H,W or H,W,3")
+    return tuple(nums)  # type: ignore[return-value]
+
+
+def parse_video_preset(value: str | None) -> int | str | None:
+    if value is None or not value.strip():
+        return None
+    return int(value) if value.isdigit() else value
+
+
+def quaternion_wxyz_from_rpy(rpy: np.ndarray) -> np.ndarray:
+    """Convert XYZ RPY radians to continuous, normalized quaternion in wxyz order."""
+    rpy = np.asarray(rpy, dtype=np.float64)
+    finite_rows = np.isfinite(rpy).all(axis=1)
+    safe_rpy = np.nan_to_num(rpy, nan=0.0, posinf=0.0, neginf=0.0)
+    q_xyzw = Rotation.from_euler("xyz", safe_rpy).as_quat()
+    q_wxyz = q_xyzw[:, [3, 0, 1, 2]]
+    q_wxyz /= np.linalg.norm(q_wxyz, axis=1, keepdims=True)
+    for index in range(1, len(q_wxyz)):
+        if float(np.dot(q_wxyz[index - 1], q_wxyz[index])) < 0.0:
+            q_wxyz[index] *= -1.0
+    q_wxyz[~finite_rows] = np.nan
+    return q_wxyz.astype(np.float32)
+
+
+def make_eef_series(eef_data: np.ndarray, gripper_opening: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return state16, raw RPY debug12, and continuous quaternion debug8."""
+    rpy_debug = np.concatenate([eef_data[:, 0:6], eef_data[:, 7:13]], axis=1).astype(np.float32)
+    left_quat = quaternion_wxyz_from_rpy(eef_data[:, 3:6])
+    right_quat = quaternion_wxyz_from_rpy(eef_data[:, 10:13])
+    state = np.concatenate(
+        [
+            eef_data[:, 0:3], left_quat, gripper_opening[:, 0:1],
+            eef_data[:, 7:10], right_quat, gripper_opening[:, 1:2],
+        ],
+        axis=1,
+    ).astype(np.float32)
+    quat_debug = np.concatenate([left_quat, right_quat], axis=1).astype(np.float32)
+    return state, rpy_debug, quat_debug
+
+
+def convert_hdf5_episode(
+    writer: EpisodeWriter | None,
+    hdf5_path: Path,
+    allow_missing_images: bool,
+    left_closed: float,
+    left_open: float,
+    right_closed: float,
+    right_open: float,
+    median_window: int,
+    max_step_raw: float,
+    lowpass_alpha: float,
+    task_fallback: str,
+    task_override: str | None,
+    image_shapes: dict[str, ImageShape],
+    crops: dict[str, CropBox | None],
+    decode_workers: int,
+    dry_run: bool,
+) -> dict[str, int]:
+    with h5py.File(hdf5_path, "r") as h5:
+        if JOINT_KEY not in h5 or EEF_KEY not in h5:
+            raise RuntimeError(f"{hdf5_path}: required HDF5 datasets are 'joint' and 'eef_pose'")
+        joint_data = np.asarray(h5[JOINT_KEY][:], dtype=np.float32)
+        eef_data = np.asarray(h5[EEF_KEY][:], dtype=np.float32)
+        if joint_data.ndim != 2 or joint_data.shape[1] < 16:
+            raise RuntimeError(f"{hdf5_path}: expected joint shape [N, >=16], got {joint_data.shape}")
+        if eef_data.ndim != 2 or eef_data.shape[1] < 14:
+            raise RuntimeError(f"{hdf5_path}: expected eef_pose shape [N, >=14], got {eef_data.shape}")
+        video_frames = read_videos_parallel(
+            h5, allow_missing_images, min(len(joint_data), len(eef_data)), image_shapes, crops, decode_workers
+        )
+        task = read_task(h5, task_fallback, task_override)
+
+    frame_count = min(len(joint_data), len(eef_data), *[len(frames) for frames in video_frames.values()])
+    if frame_count < 2:
+        raise RuntimeError(f"{hdf5_path}: need at least 2 aligned frames, got {frame_count}")
+
+    raw_gripper = np.stack([joint_data[:frame_count, 7], joint_data[:frame_count, 15]], axis=1).astype(np.float32)
+    smooth_gripper = np.stack(
+        [
+            smooth_gripper_raw(raw_gripper[:, 0], median_window, max_step_raw, lowpass_alpha),
+            smooth_gripper_raw(raw_gripper[:, 1], median_window, max_step_raw, lowpass_alpha),
+        ],
+        axis=1,
+    )
+    opening = np.stack(
+        [
+            normalize_gripper_opening(smooth_gripper[:, 0], left_closed, left_open),
+            normalize_gripper_opening(smooth_gripper[:, 1], right_closed, right_open),
+        ],
+        axis=1,
+    )
+    state_series, rpy_series, quat_series = make_eef_series(eef_data[:frame_count], opening)
+    source_joints = np.concatenate([joint_data[:frame_count, 0:7], joint_data[:frame_count, 8:15]], axis=1).astype(np.float32)
+
+    written = invalid = 0
+    for index in range(frame_count - 1):
+        state = state_series[index]
+        action = state_series[index + 1]
+        if not np.isfinite(state).all() or not np.isfinite(action).all():
+            invalid += 1
+            continue
+        frame = {
+            OBS_STATE: state,
+            ACTION: action,
+            OUTPUT_IMAGE_KEYS["global"]: video_frames["global"][index],
+            OUTPUT_IMAGE_KEYS["left_wrist"]: video_frames["left_wrist"][index],
+            OUTPUT_IMAGE_KEYS["right_wrist"]: video_frames["right_wrist"][index],
+            "debug.joints_rad": source_joints[index],
+            "debug.next_joints_rad": source_joints[index + 1],
+            "debug.eef_pose_rpy": rpy_series[index],
+            "debug.next_eef_pose_rpy": rpy_series[index + 1],
+            "debug.eef_quat_wxyz": quat_series[index],
+            "debug.next_eef_quat_wxyz": quat_series[index + 1],
+            "debug.gripper_raw": raw_gripper[index],
+            "debug.next_gripper_raw": raw_gripper[index + 1],
+            "debug.gripper_smooth_raw": smooth_gripper[index],
+            "debug.next_gripper_smooth_raw": smooth_gripper[index + 1],
+            "debug.timing": np.asarray([1000.0 / FPS, float(index), float(index + 1)], dtype=np.float32),
+            "task": task,
+        }
+        if not dry_run:
+            if writer is None:
+                raise RuntimeError("writer is required when dry_run is false")
+            writer.add_frame(frame)
+        written += 1
+
+    if not dry_run:
+        if writer is None:
+            raise RuntimeError("writer is required when dry_run is false")
+        if written:
+            writer.save_episode()
+        else:
+            writer.discard_episode()
+    return {"written": written, "invalid": invalid, "source_frames": frame_count}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    default_decode_workers = max(1, min(3, os.cpu_count() or 1))
+    default_writer_threads = max(4, min(8, os.cpu_count() or 4))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset-dir", default=str(DATASET_DIR), help="UMI root containing episode*/data.hdf5")
+    parser.add_argument("--hdf5-path", nargs="*", help="explicit data.hdf5 path(s); overrides --dataset-dir")
+    parser.add_argument("--episode-index", type=int, nargs="*", help="convert only these episode indices")
+    parser.add_argument("--dataset-root", default=str(DATASET_ROOT), help="new LeRobot v3 EEF dataset root")
+    parser.add_argument("--repo-id", default=DATASET_REPO_ID)
+    parser.add_argument("--task", default=TASK)
+    parser.add_argument("--task-override", default=None)
+    parser.add_argument("--image-shape", default="480,640,3", help="output video shape as H,W,C")
+    parser.add_argument("--global-image-shape", default=None)
+    parser.add_argument("--left-wrist-image-shape", default=None)
+    parser.add_argument("--right-wrist-image-shape", default=None)
+    parser.add_argument("--global-crop", default=None, help="x,y,width,height in source pixels")
+    parser.add_argument("--left-wrist-crop", default=None, help="x,y,width,height in source pixels")
+    parser.add_argument("--right-wrist-crop", default=None, help="x,y,width,height in source pixels")
+    parser.add_argument("--allow-missing-images", action="store_true")
+    parser.add_argument("--left-gripper-closed-raw", type=float, default=3.0)
+    parser.add_argument("--left-gripper-open-raw", type=float, default=1000.0)
+    parser.add_argument("--right-gripper-closed-raw", type=float, default=3.0)
+    parser.add_argument("--right-gripper-open-raw", type=float, default=1000.0)
+    parser.add_argument("--gripper-median-window", type=int, default=5)
+    parser.add_argument("--gripper-max-step-raw", type=float, default=80.0)
+    parser.add_argument("--gripper-lowpass-alpha", type=float, default=0.35)
+    parser.add_argument("--decode-workers", type=int, default=default_decode_workers, help="parallel camera decode threads")
+    parser.add_argument("--image-writer-processes", type=int, default=0)
+    parser.add_argument("--image-writer-threads", type=int, default=default_writer_threads)
+    parser.add_argument("--video-codec", default="libsvtav1")
+    parser.add_argument("--video-crf", type=float, default=30.0)
+    parser.add_argument("--video-preset", default=None)
+    parser.add_argument("--video-gop", type=int, default=2)
+    parser.add_argument("--dry-run", action="store_true", help="parse and count without writing output")
+    return parser
+
+
+def main() -> int:
+    args = build_parser().parse_args()
+    if args.decode_workers <= 0 or args.image_writer_processes < 0 or args.image_writer_threads <= 0:
+        raise ValueError("worker/process/thread counts must be positive, with processes >= 0")
+    if not args.hdf5_path and not Path(args.dataset_dir).expanduser().is_dir():
+        raise FileNotFoundError(f"dataset dir not found: {args.dataset_dir}")
+    paths = hdf5_paths(Path(args.dataset_dir).expanduser().resolve(), args.episode_index, args.hdf5_path)
+    if not paths:
+        raise RuntimeError(f"No data.hdf5 files found under {args.dataset_dir}")
+
+    default_shape = parse_image_shape(args.image_shape)
+    image_shapes = {
+        "global": parse_image_shape(args.global_image_shape) if args.global_image_shape else default_shape,
+        "left_wrist": parse_image_shape(args.left_wrist_image_shape) if args.left_wrist_image_shape else default_shape,
+        "right_wrist": parse_image_shape(args.right_wrist_image_shape) if args.right_wrist_image_shape else default_shape,
+    }
+    crops = {
+        "global": parse_crop_box(args.global_crop),
+        "left_wrist": parse_crop_box(args.left_wrist_crop),
+        "right_wrist": parse_crop_box(args.right_wrist_crop),
+    }
+    encoder = VideoEncoderConfig(
+        vcodec=str(args.video_codec),
+        crf=float(args.video_crf),
+        preset=parse_video_preset(args.video_preset),
+        g=int(args.video_gop),
+    )
+    dataset_root = Path(args.dataset_root).expanduser().resolve()
+    writer = None if args.dry_run else EpisodeWriter(
+        dataset_root,
+        str(args.repo_id),
+        image_shapes,
+        int(args.image_writer_processes),
+        int(args.image_writer_threads),
+        encoder,
+    )
+    total_written = total_invalid = 0
+    try:
+        print(f"{PIPELINE_VERSION}: data.hdf5 -> LeRobot v3 absolute EEF quaternion(wxyz)")
+        print(f"input={Path(args.dataset_dir).expanduser().resolve()} output={dataset_root} dry_run={args.dry_run}")
+        print(f"decode_workers={args.decode_workers} image_writer_processes={args.image_writer_processes} image_writer_threads={args.image_writer_threads}")
+        print("contract: observation.state=current pose16, action=next-frame absolute pose16; quaternion order=wxyz")
+        print("input HDF5 files are read-only and are never deleted or modified")
+        for hdf5_path in paths:
+            result = convert_hdf5_episode(
+                writer,
+                hdf5_path,
+                bool(args.allow_missing_images),
+                float(args.left_gripper_closed_raw),
+                float(args.left_gripper_open_raw),
+                float(args.right_gripper_closed_raw),
+                float(args.right_gripper_open_raw),
+                int(args.gripper_median_window),
+                float(args.gripper_max_step_raw),
+                float(args.gripper_lowpass_alpha),
+                str(args.task),
+                None if args.task_override is None else str(args.task_override),
+                image_shapes,
+                crops,
+                int(args.decode_workers),
+                bool(args.dry_run),
+            )
+            total_written += result["written"]
+            total_invalid += result["invalid"]
+            print(f"{hdf5_path}: source_frames={result['source_frames']} written={result['written']} invalid={result['invalid']}")
+        if not args.dry_run:
+            contract = {
+                "pipeline_version": PIPELINE_VERSION,
+                "source": "HDF5 eef_pose xyz+rpy+gripper and joint gripper feedback",
+                "quaternion_order": "wxyz",
+                "observation_state": STATE_NAMES,
+                "action": ACTION_NAMES,
+                "action_semantics": "absolute next-frame EEF target, not delta",
+                "fps": FPS,
+                "decode_workers": int(args.decode_workers),
+                "image_writer_processes": int(args.image_writer_processes),
+                "image_writer_threads": int(args.image_writer_threads),
+            }
+            (dataset_root / "meta" / "eef_quaternion_contract.json").write_text(
+                json.dumps(contract, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+            )
+        print(f"done: written={total_written} invalid={total_invalid} episodes={len(paths)}")
+        return 0
+    finally:
+        if writer is not None:
+            writer.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

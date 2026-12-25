@@ -1,0 +1,20 @@
+# /**:
+fd_manipulator_node_left:
+  ros__parameters:
+    prefix: "left_"
+    dev: "/dev/ttyUSB0"
+    baudrate: 115200
+    id: 1
+    close_speed: 500
+    close_power: 800
+    open_speed: 500
+
+fd_manipulator_node_right:
+  ros__parameters:
+    prefix: "right_"
+    dev: "/dev/ttyUSB1"
+    baudrate: 115200
+    id: 1
+    close_speed: 500
+    close_power: 800
+    open_speed: 500

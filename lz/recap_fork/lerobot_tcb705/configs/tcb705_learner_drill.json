@@ -1,0 +1,150 @@
+{
+    "output_dir": "outputs/tcb705_rl",
+    "use_rerun": false,
+    "job_name": "tcb705_rl",
+    "resume": false,
+    "seed": 42,
+    "num_workers": 2,
+    "batch_size": 8,
+    "log_freq": 10,
+    "save_freq": 100,
+    "save_checkpoint": true,
+    "offline_output_dir": "outputs/tcb705_rl_offline",
+    "offline_save_freq": 100,
+    "episode_logging_freq": 1000000,
+    "episode_save_freq": 1000000,
+    "video_logging_cameras": [
+        "global"
+    ],
+    "wandb": {
+        "enable": false,
+        "project": "tcb705_rl",
+        "offline_project": "tcb705_rl_offline",
+        "disable_artifact": true
+    },
+    "buffer_cache_dir": null,
+    "dataset": {
+        "root": "/home/user/recap_fork_rl/data/tcb705_224",
+        "repo_id": "local/tcb705_shorts_224",
+        "use_imagenet_stats": false,
+        "max_episodes": 30,
+        "additional_offline_dataset_paths": []
+    },
+    "policy": {
+        "type": "pi05_rl",
+        "push_to_hub": false,
+        "task": "Fold the shorts",
+        "pi05_checkpoint": "/home/user/recap_fork_rl/ckpt",
+        "tokenizer_max_length": 200,
+        "max_state_dim": 32,
+        "max_action_dim": 32,
+        "chunk_size": 50,
+        "n_action_steps": 50,
+        "num_inference_steps": 5,
+        "use_separate_critic": true,
+        "knowledge_insulation": true,
+        "loss_weight_flow": 1.0,
+        "loss_weight_action_ce": 0.0,
+        "loss_weight_subtask_ce": 0.0,
+        "inference_advantage": 1.0,
+        "advantage_scaling": 0.2,
+        "production_prompt_format": true,
+        "n_obs_steps": 1,
+        "reward_normalization_constant": 5.0,
+        "terminal_failure_reward": -16.0,
+        "truncation_failure_penalty": false,
+        "critic_target": "mc",
+        "critic_pretrained_path": "/home/user/recap_fork_rl/out/critic_final_v2/critic_best.safetensors",
+        "normalization_mapping": {
+            "VISUAL": "IDENTITY",
+            "STATE": "QUANTILES",
+            "ACTION": "QUANTILES"
+        },
+        "action_encoding": "absolute",
+        "input_features": {
+            "observation.images.global": {
+                "type": "VISUAL",
+                "shape": [
+                    3,
+                    224,
+                    224
+                ]
+            },
+            "observation.images.left_wrist": {
+                "type": "VISUAL",
+                "shape": [
+                    3,
+                    224,
+                    224
+                ]
+            },
+            "observation.images.right_wrist": {
+                "type": "VISUAL",
+                "shape": [
+                    3,
+                    224,
+                    224
+                ]
+            },
+            "observation.state": {
+                "type": "STATE",
+                "shape": [
+                    16
+                ]
+            }
+        },
+        "output_features": {
+            "action": {
+                "type": "ACTION",
+                "shape": [
+                    16
+                ]
+            }
+        },
+        "device": "cuda",
+        "actor_device": "cuda:0",
+        "learner_device": "cuda:0",
+        "use_amp": false,
+        "dataset_stats": null,
+        "storage_device": "cpu",
+        "dtype": "bfloat16",
+        "gradient_checkpointing": true,
+        "online_steps": 100,
+        "online_buffer_capacity": 20000,
+        "offline_buffer_capacity": 30000,
+        "online_step_before_learning": 3000,
+        "policy_update_freq": 1,
+        "discount": 0.97,
+        "async_prefetch": false,
+        "num_critics": 1,
+        "critic_lr": 1e-05,
+        "actor_lr": 1e-05,
+        "critic_target_update_weight": 0.005,
+        "utd_ratio": 1,
+        "grad_clip_norm": 2.0,
+        "gradient_accumulation_steps": 4,
+        "offline_steps": 0,
+        "trainable_params": {
+            "vision_encoder_from_layer": {
+                "vision_tower": null,
+                "multi_modal_projector": false
+            },
+            "language_from_layer": 12,
+            "critic_language_from_layer": 0
+        },
+        "actor_learner_config": {
+            "learner_host": "127.0.0.1",
+            "learner_port": 50051,
+            "policy_parameters_push_frequency": 100000
+        },
+        "concurrency": {
+            "actor": "threads",
+            "learner": "threads"
+        },
+        "text_tokenizer_name": "/home/user/recap_fork_rl/tok"
+    },
+    "env": {
+        "type": "gym_manipulator",
+        "fps": 30
+    }
+}

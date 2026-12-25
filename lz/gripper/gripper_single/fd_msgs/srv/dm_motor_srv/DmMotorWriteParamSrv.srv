@@ -1,0 +1,5 @@
+int32 servo_id          # Slave_id  设备地址
+int32 reg_addr          # 参数地址
+float32 reg_val
+---
+bool response_stat

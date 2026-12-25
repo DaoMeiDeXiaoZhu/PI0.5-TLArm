@@ -1,0 +1,59 @@
+task_name: "single_arm_pick_place"
+language_instruction: "pick up snack and place it inside the yellow taped area"
+robot_mode: "single_arm"
+pipeline_version: "tcb710-eef-delta-state10-v2"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_pick_place_state10"
+  repo_id: "local/tcb710_spacemouse_eef_delta_dual_d435_30hz_state10"
+  fps: 30
+
+observation:
+  images:
+    - "observation.images.top"
+    - "observation.images.wrist"
+  state:
+    dim: 10
+    type: "gripper_opening + TCP xyz(m) + TCP rotation6d"
+    names:
+      - "gripper_opening"
+      - "tcp_x_m"
+      - "tcp_y_m"
+      - "tcp_z_m"
+      - "tcp_rot6d_c0x"
+      - "tcp_rot6d_c0y"
+      - "tcp_rot6d_c0z"
+      - "tcp_rot6d_c1x"
+      - "tcp_rot6d_c1y"
+      - "tcp_rot6d_c1z"
+
+action:
+  dim: 7
+  type: "TCP delta in base frame + gripper command"
+  names:
+    - "delta_x_mm_base"
+    - "delta_y_mm_base"
+    - "delta_z_mm_base"
+    - "delta_rx_rad_base"
+    - "delta_ry_rad_base"
+    - "delta_rz_rad_base"
+    - "gripper_command"
+  gripper_semantics:
+    open: 1
+    close: 0
+
+control:
+  fps: 30
+  n_obs_steps: 3
+  obs_step_stride: 3
+  chunk_size: 50
+  n_action_steps: 50
+
+safety:
+  max_translation_mm: 5.0
+  max_rotation_rad: 0.05
+  max_joint_delta_deg: [0.8, 0.8, 0.8, 0.8, 0.5, 0.7, 0.7]
+  max_policy_observation_age_sec: 0.5
+  close_confirm_plans: 3
+  open_confirm_plans: 3
+  stop_after_release_steps: 150

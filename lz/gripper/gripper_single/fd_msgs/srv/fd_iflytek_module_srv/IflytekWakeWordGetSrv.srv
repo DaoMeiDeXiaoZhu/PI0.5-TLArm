@@ -1,0 +1,3 @@
+---
+# 唤醒词列表
+string[] wakeup_words

@@ -1,0 +1,32 @@
+topics:
+  - name: /tlibot_vr_direct_sdk/actual_joint_states
+    type: sensor_msgs/msg/JointState
+    sub_path: arm/jointState/directSdkJoint
+
+  - name: /tlibot_vr_direct_sdk/actual_arm_pose_left
+    type: std_msgs/msg/Float64MultiArray
+    sub_path: arm/endPose/l
+
+  - name: /tlibot_vr_direct_sdk/actual_arm_pose_right
+    type: std_msgs/msg/Float64MultiArray
+    sub_path: arm/endPose/r
+
+  - name: /fd_robot/manipulator/left_current_opening_left
+    type: std_msgs/msg/Float32
+    sub_path: gripper/encoder/l
+
+  - name: /fd_robot/manipulator/right_current_opening_right
+    type: std_msgs/msg/Float32
+    sub_path: gripper/encoder/r
+
+  - name: /global_camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/global_camera
+
+  - name: /left_wrist_camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/left_wrist_camera
+
+  - name: /right_wrist_camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/right_wrist_camera

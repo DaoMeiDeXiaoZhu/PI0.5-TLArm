@@ -1,0 +1,6 @@
+int32 servo_id          # Slave_id  设备地址
+uint16 index            # 参数地址
+uint8 sub_index         # 次级地址
+---
+bool response_stat
+int32 reg_val

@@ -1,0 +1,42 @@
+model:
+  name: "pi05"
+  pretrained_path: "/home/ubuntu/lz/tcb_pi05_pipeline/cache/huggingface/pi05_base_tcb710_local"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_pick_place_state10"
+  repo_id: "local/tcb710_spacemouse_eef_delta_dual_d435_30hz_state10"
+  fps: 30
+
+train:
+  steps: 100000
+  batch_size: 2
+  num_workers: 2
+  persistent_workers: true
+  log_freq: 1
+  save_freq: 5000
+  exclude_episodes: [5]
+  validation_episode_rule: "默认使用 episode 0,10,20,... 作为固定验证集"
+
+policy:
+  n_obs_steps: 3
+  obs_step_stride: 3
+  chunk_size: 50
+  n_action_steps: 50
+  gripper_action_index: 6
+  gripper_loss_weight: 5.0
+  normalization_mapping:
+    ACTION: "QUANTILES"
+    STATE: "MIXED_QUANTILES"
+    VISUAL: "IDENTITY"
+
+lora:
+  r: 16
+  alpha: 32
+
+optimizer:
+  policy_lr: 3.0e-6
+  scheduler_decay_lr: 3.0e-7
+
+output:
+  checkpoint_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/outputs/lerobot"
+  log_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/runs/single_arm_pick_place"

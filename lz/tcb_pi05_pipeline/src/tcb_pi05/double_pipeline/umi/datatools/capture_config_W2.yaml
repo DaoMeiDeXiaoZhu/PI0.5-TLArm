@@ -1,0 +1,28 @@
+topics:
+  - name: /joint_states
+    type: sensor_msgs/msg/JointState
+    sub_path: arm/jointState/w2ArmJoint
+
+  - name: /tl_driver/armleft/end_pose
+    type: geometry_msgs/msg/PoseStamped
+    sub_path: arm/endPose/machineArmEffpose_l
+    
+  - name: /tl_driver/armright/end_pose
+    type: geometry_msgs/msg/PoseStamped
+    sub_path: arm/endPose/machineArmEffpose_r
+
+#  - name: /fd_robot/fd_gripper_left
+#    type: std_msgs/msg/UInt16
+#    sub_path: gripper/encoder/pika_l
+
+#  - name: /fd_robot/fd_gripper_right
+#    type: std_msgs/msg/UInt16
+#    sub_path: gripper/encoder/pika_r
+
+  - name: /camera/head/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/w2CameraHead
+    
+  - name: /camera/left_arm/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/ArmCameraLeft

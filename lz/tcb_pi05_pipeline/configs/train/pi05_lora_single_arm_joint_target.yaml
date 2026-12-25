@@ -1,0 +1,42 @@
+model:
+  name: "pi05"
+  pretrained_path: "/home/ubuntu/lz/tcb_pi05_pipeline/cache/huggingface/pi05_base_tcb710_local"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_joint_target_state8_smooth_gripper"
+  repo_id: "local/tcb710_hdf5_joint_target_dual_d435_30hz_state8_smooth_gripper"
+  fps: 30
+
+train:
+  steps: 100000
+  batch_size: 2
+  num_workers: 2
+  persistent_workers: true
+  log_freq: 1
+  save_freq: 5000
+  exclude_episodes: []
+  validation_episode_rule: "默认不切验证集；所有 episode 都进入训练。只有显式设置 VAL_EPISODES 时才保留验证集。"
+
+policy:
+  n_obs_steps: 1
+  obs_step_stride: 1
+  chunk_size: 50
+  n_action_steps: 50
+  gripper_action_index: 7
+  gripper_loss_weight: 1.0
+  normalization_mapping:
+    ACTION: "QUANTILES"
+    STATE: "QUANTILES"
+    VISUAL: "IDENTITY"
+
+lora:
+  r: 16
+  alpha: 32
+
+optimizer:
+  policy_lr: 2.5e-5
+  scheduler_decay_lr: 2.5e-6
+
+output:
+  checkpoint_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/outputs/lerobot"
+  log_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/runs/single_arm_joint_target"

@@ -1,0 +1,39 @@
+      (1)ros2 service call /fd_robot/manipulator/SetID fd_msgs/srv/SetID  "{gripper_setid: num,gripper_id: 1, status: 'set_id'}"
+      设置夹爪ID------参数num范围1-254,默认夹爪ID为1
+
+      (2)ros2 service call /fd_robot/manipulator/Setopenlimit fd_msgs/srv/Setopenlimit "{openmax: num1,openmin: num2,gripper_id: 1, status: 'set_openlimit'}"
+      设置夹爪开口上下限------参数num1，num2范围 0-1000
+
+      (3)ros2 service call /fd_robot/manipulator/Setclearerror fd_msgs/srv/Setclearerror "{gripper_id: 1, status: 'set_clearerror'}"
+      清除故障
+
+      (4)ros2 service call /fd_robot/manipulator/Setmovetgt fd_msgs/srv/Setmovetgt "{movetgt: num,gripper_id: 1, status: 'set_move_tgt'}"
+      设置夹爪开口度------参数num 范围 0-1000
+
+      (5)ros2 service call /fd_robot/manipulator/Setmovemax fd_msgs/srv/Setmovemax "{speed: num,gripper_id: 1, status: 'set_movemax'}"
+      指定速度松开夹爪------参数num 范围 1-1000
+
+      (6)ros2 service call /fd_robot/manipulator/Setmovemin fd_msgs/srv/Setmovemin "{speed: num,power: num1,gripper_id: 1, status: 'set_movemin'}"
+      指定速度力值夹爪抓取------参数num 范围 1-1000  num1 范围50-1000
+
+
+      (7)ros2 service call /fd_robot/manipulator/Setmoveminhold fd_msgs/srv/Setmoveminhold "{speed: num,power: num1,gripper_id: 1, status: 'set_moveminhold'}"
+      指定速度力值夹爪持续抓取------参数num 范围 1-1000  num1 范围50-1000
+
+      (8)ros2 service call /fd_robot/manipulator/Setestop fd_msgs/srv/Setestop "{gripper_id: 1, status: 'set_estop'}"
+      急停
+
+      (9)ros2 service call /fd_robot/manipulator/Setparam fd_msgs/srv/Setparam "{gripper_id: 1, status: 'set_param'}"
+      参数固化
+
+      (10)ros2 service call /fd_robot/manipulator/Getopenlimit fd_msgs/srv/Getopenlimit "{gripper_id: 1, status: 'get_openlimit'}"
+      读取夹爪开口上下限位
+      
+      (11)ros2 service call /fd_robot/manipulator/Getcopen fd_msgs/srv/Getcopen "{gripper_id: 1, status: 'get_copen'}"
+      读取夹爪开口度
+      
+      (12)ros2 service call /fd_robot/manipulator/Getstatus fd_msgs/srv/Getstatus "{gripper_id: 1, status: 'get_status'}"
+      读取夹爪状态，故障码，温度
+  
+
+

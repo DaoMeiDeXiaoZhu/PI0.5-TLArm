@@ -1,0 +1,20 @@
+topics:
+  - name: /joint_states_single
+    type: sensor_msgs/msg/JointState
+    sub_path: arm/jointState/marchineArmJoint
+
+  - name: /fd_robot/arm_pose_single_left
+    type: std_msgs/msg/Float64MultiArray
+    sub_path: arm/endPose/machineArmEffpose
+
+  - name: /fd_robot/manipulator/current_opening_single
+    type: std_msgs/msg/Float32
+    sub_path: gripper/encoder/pika
+
+  - name: /top_camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/top_camera
+    
+  - name: /wrist_camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/wrist_camera

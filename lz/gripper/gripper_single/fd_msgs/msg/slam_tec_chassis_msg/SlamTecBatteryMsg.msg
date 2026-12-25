@@ -1,0 +1,6 @@
+uint8 percentage
+uint8 is_charge
+uint8 is_dc_connected
+string docking_status
+string power_stage
+string sleep_mode

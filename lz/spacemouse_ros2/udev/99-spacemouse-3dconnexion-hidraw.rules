@@ -1,0 +1,11 @@
+# 3Dconnexion SpaceMouse / SpaceNavigator 等：允许非 root 通过 hidraw 访问（hidapi 后端）。
+#
+# 安装（需管理员）：
+#   sudo cp udev/99-spacemouse-3dconnexion-hidraw.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# 然后拔掉设备再插上，或重新登录。
+#
+# 说明：默认 hidraw 常为 root:root 0600；本规则将 VID 256f 的节点设为 plugdev 组可读写。
+# 请确认当前用户在 plugdev 组：groups | grep plugdev；若没有：sudo usermod -aG plugdev $USER 后重新登录。
+
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="256f", MODE="0660", GROUP="plugdev"

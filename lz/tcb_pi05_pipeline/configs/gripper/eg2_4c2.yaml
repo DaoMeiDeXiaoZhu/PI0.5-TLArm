@@ -1,0 +1,17 @@
+gripper:
+  name: "EG2-4C2"
+  ros_topic: "/fd_robot/fd_gripper_single"
+  hand: "single"
+  id: 1
+  speed: 300
+  power: 300
+  opening_scale: 1000.0
+
+command_semantics:
+  open: 1
+  close: 0
+
+runtime:
+  feedback_poll_sec: 0.2
+  max_feedback_age_sec: 3.0
+  settle_sec: 1.5

@@ -1,0 +1,6 @@
+# /**:
+fd_manipulator_node:
+  ros__parameters:
+    dev: "/dev/ttyUSB0"
+    baudrate: 115200
+    id: "1"

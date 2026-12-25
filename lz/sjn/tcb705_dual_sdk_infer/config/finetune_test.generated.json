@@ -1,0 +1,217 @@
+{
+  "policy": {
+    "checkpoint": "/home/ubuntu/lz/tcb_pi05_pipeline/outputs/lerobot/pi05_finetune_expert_data708_scene_A_run2/027000/pretrained_model",
+    "dataset_root": "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/dual_arm_fold_shorts_joint_target_state16_top140_clean_v1",
+    "repo_id": "local/tcb705_dual_fold_shorts_joint_target_state16_top140_clean_v1",
+    "tokenizer_path": "/home/ubuntu/lz/tcb_pi05_pipeline/cache/huggingface/paligemma-3b-pt-224",
+    "task": "Fold the shorts",
+    "image_size": 224,
+    "zmq_address": "tcp://127.0.0.1:5555"
+  },
+  "robot": {
+    "sdk_dir": "/home/ubuntu/lz/22.07/TCB_SDK/example/天链机器人-机械臂SDK(Python)/Python/Linux/x86/2403_SDK_x86",
+    "speed": 60,
+    "vmax": [
+      60,
+      60,
+      60,
+      60,
+      60,
+      60,
+      60
+    ],
+    "amax": [
+      3000,
+      3000,
+      3000,
+      3000,
+      3000,
+      3000,
+      3000
+    ],
+    "jmax": [
+      50000,
+      50000,
+      50000,
+      50000,
+      50000,
+      50000,
+      50000
+    ],
+    "joint_limits_deg": [
+      [
+        -360,
+        360
+      ],
+      [
+        -135,
+        135
+      ],
+      [
+        -360,
+        360
+      ],
+      [
+        -235,
+        55
+      ],
+      [
+        -360,
+        360
+      ],
+      [
+        -200,
+        35
+      ],
+      [
+        -360,
+        360
+      ]
+    ],
+    "left": {
+      "ip": "192.0.2.14"
+    },
+    "right": {
+      "ip": "192.0.2.13"
+    }
+  },
+  "curobo": {
+    "enabled": false,
+    "python": "/home/ubuntu/miniconda3/envs/curobo_vr/bin/python",
+    "root": "/home/ubuntu/lz/curobo",
+    "left_collision_config": "/home/ubuntu/lz/spacemouse_ros2/tl_kinematics/config/curobo/left_tcb705_collision.yml",
+    "right_collision_config": "/home/ubuntu/lz/spacemouse_ros2/tl_kinematics/config/curobo/right_tcb705_collision.yml",
+    "max_self_collision_cost": 0.0,
+    "joint_limit_soft_margin_deg": 3.0,
+    "max_ik_candidate_step_deg": 20.0,
+    "joint_limit_pose_projection": {
+      "enabled": true,
+      "activation_margin_deg": 8.0,
+      "cushion": 0.95,
+      "retry_factors": [
+        1.0,
+        0.5,
+        0.0
+      ]
+    },
+    "retry_sec": 0.2
+  },
+  "grippers": {
+    "left": {
+      "port": "/dev/ttyUSB1",
+      "id": 1
+    },
+    "right": {
+      "port": "/dev/ttyUSB0",
+      "id": 1
+    },
+    "baudrate": 115200,
+    "opening_closed": 0,
+    "opening_open": 1000,
+    "command_deadband": 10,
+    "manual_close_hold_sec": 2.0,
+    "manual_close_repeat_hz": 30.0,
+    "close_speed": 500,
+    "close_power": 800,
+    "open_speed": 500,
+    "initialize_before_inference": true,
+    "initialize_left_close_first": true,
+    "initialize_left_close_wait_sec": 1.0,
+    "initialize_open_wait_sec": 1.0,
+    "initialize_close_wait_sec": 1.0,
+    "initialize_final_open_wait_sec": 1.0
+  },
+  "cameras": [
+    {
+      "role": "global",
+      "serial": "900000000007",
+      "topic": "/global_camera/color/image_raw",
+      "feature_key": "observation.images.global",
+      "width": 640,
+      "height": 480,
+      "fps": 30,
+      "crop": [
+        0,
+        140,
+        640,
+        340
+      ],
+      "auto_exposure": true,
+      "auto_exposure_warmup_frames": 90
+    },
+    {
+      "role": "left_wrist",
+      "serial": "900000000008",
+      "topic": "/left_wrist_camera/color/image_raw",
+      "feature_key": "observation.images.left_wrist",
+      "width": 640,
+      "height": 480,
+      "fps": 30,
+      "crop": null,
+      "auto_exposure": true,
+      "auto_exposure_warmup_frames": 90
+    },
+    {
+      "role": "right_wrist",
+      "serial": "900000000009",
+      "topic": "/right_wrist_camera/color/image_raw",
+      "feature_key": "observation.images.right_wrist",
+      "width": 640,
+      "height": 480,
+      "fps": 30,
+      "crop": null,
+      "auto_exposure": true,
+      "auto_exposure_warmup_frames": 90
+    }
+  ],
+  "camera_ros": {
+    "ros_distro": "jazzy",
+    "workspace_setup": "/home/ubuntu/lz/TCB705_VR_DIRECT_SDK_BUNDLE_20260724_dagger/sjn/tcb705_dual_sdk_infer/.ros_jazzy_realsense_overlay/install/setup.bash",
+    "launch_file": "launch/tcb705_three_realsense.launch.py",
+    "topic_wait_timeout_sec": 20.0
+  },
+  "recording_topics": {
+    "state_publish_hz": 90.0,
+    "joint_state_16d": "/tlibot_vr_direct_sdk/current_joint_state_16d",
+    "eef_pose_16d": "/tlibot_vr_direct_sdk/current_eef_pose_16d",
+    "legacy_joint_state": "/tlibot_vr_direct_sdk/current_joint_states",
+    "legacy_left_pose": "/tlibot_vr_direct_sdk/arm_pose_left",
+    "legacy_right_pose": "/tlibot_vr_direct_sdk/arm_pose_right",
+    "legacy_left_opening": "/fd_robot/manipulator/left_current_opening_left",
+    "legacy_right_opening": "/fd_robot/manipulator/right_current_opening_right"
+  },
+  "recording_gate": {
+    "enabled": true,
+    "topic": "/tcb705_hybrid/recording_active",
+    "stale_sec": 1.0,
+    "require_capture_active": true
+  },
+  "return_home": {
+    "enabled": true,
+    "service": "/tcb705_hybrid/return_home",
+    "status_topic": "/tcb705_hybrid/return_home_status",
+    "left_pose_file": "/home/ubuntu/lz/sjn/tcb705_dual_sdk_infer/config/reset_pose_left_infer.json",
+    "right_pose_file": "/home/ubuntu/lz/sjn/tcb705_dual_sdk_infer/config/reset_pose_right_infer.json",
+    "duration_sec": 15.0,
+    "hz": 50.0,
+    "max_step_deg": 1.0,
+    "completion_tolerance_deg": 2.0
+  },
+  "rollout": {
+    "steps": 2000,
+    "control_hz": 5,
+    "execution_horizon": 1,
+    "eef_execution_batch": 3,
+    "max_joint_step_deg": 1.0,
+    "model_gripper_input_mask_value": 0.0,
+    "manual_gripper_control": true,
+    "apply_gripper": false,
+    "show_cameras": false,
+    "dry_run": true,
+    "max_camera_age_sec": 1.0,
+    "camera_start_timeout_sec": 10.0,
+    "camera_start_retries": 3,
+    "camera_open_retries": 3,
+    "camera_reopen_delay_sec": 3.0
+  }
+}

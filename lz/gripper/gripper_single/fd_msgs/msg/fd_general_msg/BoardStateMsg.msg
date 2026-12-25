@@ -1,0 +1,13 @@
+uint32 board_id
+float32 cpu_user
+float32 cpu_sys
+float32 cpu_free
+uint64 mem_all
+uint64 mem_used
+uint64 mem_free
+uint64 disk_home_all
+uint64 disk_home_used
+uint64 disk_home_free
+uint64 disk_etc_all
+uint64 disk_etc_used
+uint64 disk_etc_free

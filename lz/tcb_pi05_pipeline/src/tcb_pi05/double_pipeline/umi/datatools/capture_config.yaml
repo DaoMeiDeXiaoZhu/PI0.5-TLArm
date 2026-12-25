@@ -1,0 +1,20 @@
+topics:
+  - name: /machineArm/joint
+    type: sensor_msgs/msg/JointState
+    sub_path: arm/jointState/marchineArmJoint
+
+  - name: /machineArm/eefPose
+    type: geometry_msgs/msg/PoseStamped
+    sub_path: arm/endPose/machineArmEffpose
+
+  - name: /gripper/gripper/data
+    type: data_msgs/msg/Gripper
+    sub_path: gripper/encoder/pika
+
+  - name: /camera/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/pikaGripperDepthCamera
+    
+  - name: /camera_fisheye/color/image_raw
+    type: sensor_msgs/msg/Image
+    sub_path: camera/color/pikaGripperFisheyeCamera

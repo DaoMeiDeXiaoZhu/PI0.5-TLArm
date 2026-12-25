@@ -1,0 +1,7 @@
+# 电池电量阈值
+uint8 power_threshold
+# 电池温度阈值
+uint8 temperature_threshold
+---
+# 设置结果
+bool setting_ret

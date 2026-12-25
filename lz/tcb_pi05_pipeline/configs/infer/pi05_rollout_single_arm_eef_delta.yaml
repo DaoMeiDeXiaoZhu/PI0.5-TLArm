@@ -1,0 +1,30 @@
+checkpoint:
+  run_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/outputs/lerobot/pi05_tcb710_eef_delta_state10_obs3_200ms_30hz_r16_bs2_log1_lr3e-6_100k"
+  checkpoint: "100000"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_pick_place_state10"
+  repo_id: "local/tcb710_spacemouse_eef_delta_dual_d435_30hz_state10"
+
+runtime:
+  device: "cuda"
+  control_hz: 30
+  steps: 2000
+  replan_steps: 50
+  max_policy_observation_age_sec: 0.5
+
+safety:
+  dry_run_first: true
+  arm_test_before_gripper: true
+  max_translation_mm: 5.0
+  max_rotation_rad: 0.05
+  max_consecutive_rejections: 3
+  close_confirm_plans: 1
+  open_confirm_plans: 1
+  min_close_hold_steps: 0
+  min_open_hold_steps: 0
+  gripper_vote_steps: 1
+  gripper_vote_ratio: 1.0
+  disable_close_height_gate: true
+  stop_after_release_steps: 150
+  require_driver_only: true

@@ -1,0 +1,19 @@
+[project]
+name = "tl_kinematics"
+version = "0.1.0"
+description = "SpaceMouse teleop: Joy to Cartesian delta + Pinocchio IK for TLIBOT TCB705 dual arm"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "numpy>=1.20",
+  "scipy>=1.7",
+]
+
+[build-system]
+requires = ["setuptools", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["tl_kinematics*"]
+exclude = ["urdf*"]

@@ -1,0 +1,19 @@
+cameras:
+  top:
+    serial_number: "900000000004"
+    role: "observation.images.top"
+    position: "overhead"
+    width: 640
+    height: 480
+    fps: 30
+  wrist:
+    serial_number: "900000000005"
+    role: "observation.images.wrist"
+    position: "wrist-mounted"
+    width: 640
+    height: 480
+    fps: 30
+
+notes:
+  - "训练和推理必须保持 top/wrist 角色不交换。"
+  - "进入实机推理前先运行 camera-check，确认两路图像都稳定。"

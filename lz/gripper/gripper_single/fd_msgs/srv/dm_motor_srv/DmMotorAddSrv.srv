@@ -1,0 +1,7 @@
+int32 servo_id          # Slave_id  设备地址
+int32 master_id         # Master_id 主机地址
+int32 motor_type        # 电机类型 9 = DM-H3510 | 2 = DM4310
+int32 ctrl_mode
+---
+bool response_stat
+string response_detail   # successed=成功 existed=设备已存在 failed=设备注册失败

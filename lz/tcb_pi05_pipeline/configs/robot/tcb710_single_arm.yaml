@@ -1,0 +1,33 @@
+robot:
+  name: "tcb710_single_arm"
+  type: "tcb710"
+  mode: "single_arm"
+  ros_distro: "jazzy"
+
+topics:
+  joint_state: "/joint_states_single"
+  joint_target: "/teleop/joint_targets_single_left"
+  tcp_pose: "/fd_robot/arm_pose_single_left"
+  gripper: "/fd_robot/fd_gripper_single"
+  raw_delta: "/rollout/cartesian_delta_action_raw"
+
+driver:
+  external_root: "/home/ubuntu/tl_xh/spacemouse_ros2"
+  driver_dir: "/home/ubuntu/tl_xh/spacemouse_ros2/robotic_arm_driver"
+  driver_script: "driver_chuangze_41.py"
+  kinematics_root: "/home/ubuntu/tl_xh/spacemouse_ros2/tl_kinematics"
+  urdf: "/home/ubuntu/tl_xh/spacemouse_ros2/tl_kinematics/urdf/tcb710_ys.urdf"
+
+joint_names:
+  - "tl_robot_joint1"
+  - "tl_robot_joint2"
+  - "tl_robot_joint3"
+  - "tl_robot_joint4"
+  - "tl_robot_joint5"
+  - "tl_robot_joint6"
+  - "tl_robot_joint7"
+
+safety:
+  max_joint_delta_deg: [0.8, 0.8, 0.8, 0.8, 0.5, 0.7, 0.7]
+  joint_limit_margin_deg: 2.0
+  max_tracking_error_deg: 5.0

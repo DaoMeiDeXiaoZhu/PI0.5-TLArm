@@ -1,0 +1,5 @@
+# 设置唤醒词
+string wakeup_word
+---
+# 设置结果
+bool setting_ret

@@ -1,0 +1,1358 @@
+#!/usr/bin/env python
+
+# Copyright 2025 The HuggingFace Inc. team. All rights reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import functools
+import hashlib
+import json
+import logging
+from collections.abc import Callable, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import TypedDict
+
+import numpy as np
+import torch
+import torch.nn.functional as F  # noqa: N812
+from tqdm import tqdm
+
+from lerobot.datasets.lerobot_dataset import LeRobotDataset
+from lerobot.utils.constants import ACTION, DONE, OBS_IMAGE, REWARD
+from lerobot.utils.transition import Transition
+from lerobot.rl.action_dim import ACTION_DIM
+
+logger = logging.getLogger(__name__)
+
+
+class BatchTransition(TypedDict):
+    state: dict[str, torch.Tensor]
+    action: torch.Tensor
+    reward: torch.Tensor
+    next_state: dict[str, torch.Tensor]
+    done: torch.Tensor
+    truncated: torch.Tensor
+    complementary_info: dict[str, torch.Tensor | float | int] | None = None
+
+
+def random_crop_vectorized(images: torch.Tensor, output_size: tuple) -> torch.Tensor:
+    """
+    Perform a per-image random crop over a batch of images in a vectorized way.
+    (Same as shown previously.)
+    """
+    B, C, H, W = images.shape  # noqa: N806
+    crop_h, crop_w = output_size
+
+    if crop_h > H or crop_w > W:
+        raise ValueError(
+            f"Requested crop size ({crop_h}, {crop_w}) is bigger than the image size ({H}, {W})."
+        )
+
+    tops = torch.randint(0, H - crop_h + 1, (B,), device=images.device)
+    lefts = torch.randint(0, W - crop_w + 1, (B,), device=images.device)
+
+    rows = torch.arange(crop_h, device=images.device).unsqueeze(0) + tops.unsqueeze(1)
+    cols = torch.arange(crop_w, device=images.device).unsqueeze(0) + lefts.unsqueeze(1)
+
+    rows = rows.unsqueeze(2).expand(-1, -1, crop_w)  # (B, crop_h, crop_w)
+    cols = cols.unsqueeze(1).expand(-1, crop_h, -1)  # (B, crop_h, crop_w)
+
+    images_hwcn = images.permute(0, 2, 3, 1)  # (B, H, W, C)
+
+    # Gather pixels
+    cropped_hwcn = images_hwcn[torch.arange(B, device=images.device).view(B, 1, 1), rows, cols, :]
+    # cropped_hwcn => (B, crop_h, crop_w, C)
+
+    cropped = cropped_hwcn.permute(0, 3, 1, 2)  # (B, C, crop_h, crop_w)
+    return cropped
+
+
+def random_shift(images: torch.Tensor, pad: int = 4):
+    """Vectorized random shift, imgs: (B,C,H,W), pad: #pixels"""
+    _, _, h, w = images.shape
+    images = F.pad(input=images, pad=(pad, pad, pad, pad), mode="replicate")
+    return random_crop_vectorized(images=images, output_size=(h, w))
+
+
+class ReplayBuffer:
+    def __init__(
+        self,
+        capacity: int,
+        device: str = "cuda:0",
+        state_keys: Sequence[str] | None = None,
+        image_augmentation_function: Callable | None = None,
+        use_drq: bool = True,
+        storage_device: str = "cpu",
+        optimize_memory: bool = True,
+        reward_normalization_constant: float = 1.0,
+        terminal_failure_reward: float = -1.0,
+        truncation_failure_penalty: bool = False,
+    ):
+        """
+        Replay buffer for storing transitions.
+        It will allocate tensors on the specified device, when the first transition is added.
+        NOTE: If you encounter memory issues, you can try to use the `optimize_memory` flag to save memory or
+        and use the `storage_device` flag to store the buffer on a different device.
+        Args:
+            capacity (int): Maximum number of transitions to store in the buffer.
+            device (str): The device where the tensors will be moved when sampling ("cuda:0" or "cpu").
+            state_keys (List[str]): The list of keys that appear in `state` and `next_state`.
+            image_augmentation_function (Optional[Callable]): A function that takes a batch of images
+                and returns a batch of augmented images. If None, a default augmentation function is used.
+            use_drq (bool): Whether to use the default DRQ image augmentation style, when sampling in the buffer.
+            storage_device: The device (e.g. "cpu" or "cuda:0") where the data will be stored.
+                Using "cpu" can help save GPU memory.
+            optimize_memory (bool): If True, optimizes memory by not storing duplicate next_states when
+                they can be derived from states. This is useful for large datasets where next_state[i] = state[i+1].
+        """
+        if capacity <= 0:
+            raise ValueError("Capacity must be greater than 0.")
+
+        self.capacity = capacity
+        self.device = device
+        self.storage_device = storage_device
+        self.position = 0
+        self.size = 0
+        self.initialized = False
+        self.initialized = False
+        self.optimize_memory = optimize_memory
+        self.reward_normalization_constant = reward_normalization_constant
+        self.terminal_failure_reward = terminal_failure_reward
+        self.truncation_failure_penalty = truncation_failure_penalty
+        # Monte-Carlo returns (critic_target == "mc"): enabled via enable_mc_returns(discount)
+        self.mc_discount: float | None = None
+        self._ep_len = 0     # steps written so far for the episode currently being written
+        # Dense shaping (reward_shaping.py): per-step float32 reward + per-episode exclusive cumulative sum. Only used
+        # in the MC return once a non-zero shaping value has been added (offline/demo buffers stay on the closed form).
+        self.has_shaping = False
+
+        # Track episode boundaries for memory optimization
+        self.episode_ends = torch.zeros(capacity, dtype=torch.bool, device=storage_device)
+
+        # If no state_keys provided, default to an empty list
+        self.state_keys = state_keys if state_keys is not None else []
+
+        self.image_augmentation_function = image_augmentation_function
+
+        if image_augmentation_function is None:
+            base_function = functools.partial(random_shift, pad=4)
+            self.image_augmentation_function = torch.compile(base_function)
+        self.use_drq = use_drq
+
+    def _initialize_storage(
+        self,
+        state: dict[str, torch.Tensor],
+        action: torch.Tensor,
+        complementary_info: dict[str, torch.Tensor] | None = None,
+    ):
+        """Initialize the storage tensors based on the first transition."""
+        # Determine shapes from the first transition
+        state_shapes = {key: val.squeeze(0).shape for key, val in state.items()}
+        action_shape = action.squeeze(0).shape
+
+        # Pre-allocate tensors for storage
+        self.states = {
+            key: torch.empty((self.capacity, *shape), dtype=torch.bfloat16, device=self.storage_device)
+            for key, shape in state_shapes.items()
+        }
+        self.actions = torch.empty(
+            (self.capacity, *action_shape), dtype=torch.bfloat16, device=self.storage_device
+        )
+        self.rewards = torch.empty((self.capacity,), dtype=torch.bfloat16, device=self.storage_device)
+
+        if not self.optimize_memory:
+            # Standard approach: store states and next_states separately
+            self.next_states = {
+                key: torch.empty((self.capacity, *shape), dtype=torch.bfloat16, device=self.storage_device)
+                for key, shape in state_shapes.items()
+            }
+        else:
+            # Memory-optimized approach: don't allocate next_states buffer
+            # Just create a reference to states for consistent API
+            self.next_states = self.states  # Just a reference for API consistency
+
+        self.dones = torch.empty((self.capacity,), dtype=torch.bool, device=self.storage_device)
+        self.truncateds = torch.empty((self.capacity,), dtype=torch.bool, device=self.storage_device)
+        # Filled when an episode ends: steps remaining until the episode's last step, and its outcome
+        # (0 = still running / unknown, 1 = success, 2 = failure, 3 = timeout/truncated).
+        self.steps_to_end = torch.zeros((self.capacity,), dtype=torch.int32, device=self.storage_device)
+        self.outcome = torch.zeros((self.capacity,), dtype=torch.int8, device=self.storage_device)
+        self.shaping = torch.zeros((self.capacity,), dtype=torch.float32, device=self.storage_device)
+        self.shaping_cum = torch.zeros((self.capacity,), dtype=torch.float32, device=self.storage_device)
+
+        # Initialize storage for complementary_info
+        self.has_complementary_info = complementary_info is not None
+        self.complementary_info_keys = []
+        self.complementary_info = {}
+
+        if self.has_complementary_info:
+            self.complementary_info_keys = list(complementary_info.keys())
+            # Pre-allocate tensors for each key in complementary_info
+            for key, value in complementary_info.items():
+                if isinstance(value, torch.Tensor):
+                    value_shape = value.squeeze(0).shape
+                    self.complementary_info[key] = torch.empty(
+                        (self.capacity, *value_shape), dtype=torch.bfloat16, device=self.storage_device
+                    )
+                elif isinstance(value, (int | float)):
+                    # Handle scalar values similar to reward
+                    self.complementary_info[key] = torch.empty(
+                        (self.capacity,), dtype=torch.bfloat16, device=self.storage_device
+                    )
+                else:
+                    raise ValueError(f"Unsupported type {type(value)} for complementary_info[{key}]")
+
+        self.initialized = True
+
+    def __len__(self):
+        return self.size
+
+    def add(
+        self,
+        state: dict[str, torch.Tensor],
+        action: torch.Tensor,
+        reward: float,
+        next_state: dict[str, torch.Tensor],
+        done: bool,
+        truncated: bool,
+        complementary_info: dict[str, torch.Tensor] | None = None,
+    ):
+        """Saves a transition, ensuring tensors are stored on the designated storage device."""
+        # Initialize storage if this is the first transition
+
+        if not self.initialized:
+            self._initialize_storage(state=state, action=action, complementary_info=complementary_info)
+
+        # Store the transition in pre-allocated tensors
+        for key in self.states:
+            self.states[key][self.position].copy_(state[key].squeeze(dim=0))
+
+            if not self.optimize_memory:
+                # Only store next_states if not optimizing memory
+                self.next_states[key][self.position].copy_(next_state[key].squeeze(dim=0))
+
+        self.actions[self.position].copy_(action.squeeze(0))
+        self.rewards[self.position] = reward
+        self.dones[self.position] = done
+        self.truncateds[self.position] = truncated
+        self.steps_to_end[self.position] = 0
+        self.outcome[self.position] = 0
+        shaping_value = 0.0
+        if complementary_info is not None and "shaping_reward" in complementary_info:
+            shaping_value = float(torch.as_tensor(complementary_info["shaping_reward"]).reshape(-1)[0])
+        self.shaping[self.position] = shaping_value
+        self.shaping_cum[self.position] = 0.0
+        if shaping_value != 0.0:
+            self.has_shaping = True
+        self._ep_len += 1
+        if done or truncated:
+            # Episode finished: backfill remaining-steps and outcome for its steps still in the ring. Count the episode
+            # length directly: a position difference taken modulo capacity wraps for episodes longer than the buffer.
+            n = min(self._ep_len, self.capacity)
+            ring = (self.position - n + 1 + torch.arange(n, device=self.storage_device)) % self.capacity
+            self.steps_to_end[ring] = torch.arange(n - 1, -1, -1, dtype=torch.int32, device=self.storage_device)
+            code = (1 if float(reward) > 0.5 else 2) if done else 3
+            self.outcome[ring] = code
+            sh = self.shaping[ring]
+            self.shaping_cum[ring] = torch.cumsum(sh, 0) - sh
+            self._ep_len = 0
+
+        # Handle complementary_info if provided and storage is initialized
+        if complementary_info is not None and self.has_complementary_info:
+            # Store the complementary_info
+            for key in self.complementary_info_keys:
+                if key in complementary_info:
+                    value = complementary_info[key]
+                    if isinstance(value, torch.Tensor):
+                        self.complementary_info[key][self.position].copy_(value.squeeze(dim=0))
+                    elif isinstance(value, (int | float)):
+                        self.complementary_info[key][self.position] = value
+
+        self.position = (self.position + 1) % self.capacity
+        self.size = min(self.size + 1, self.capacity)
+
+    def _window_inside_data(self, idx: torch.Tensor, K: int) -> torch.Tensor:
+        """Mask of start indices whose chunk [idx, idx+K-1] and next state (idx+K, or the last step if the chunk ends an
+        episode) only touch WRITTEN data. The original fork also sampled windows that ran past the write head, reading
+        torch.empty() garbage (NaN / huge actions, wrong next states) from a partially filled buffer, and windows that
+        straddle the newest/oldest boundary of a full ring buffer."""
+        cap, size = self.capacity, self.size
+        last = idx + K - 1
+        if size < cap:                                   # not wrapped yet: only [0, size) holds data
+            inside = last <= size - 1
+            if not self.optimize_memory:                 # next_state is stored per step (taken at the chunk's last step)
+                return inside
+            li = last.clamp(max=size - 1)
+            ends = inside & (self.dones[li] | self.truncateds[li])
+            return inside & ((idx + K <= size - 1) | ends)
+        li = last % cap
+        ends = self.dones[li] | self.truncateds[li]
+        dist = (self.position - idx) % cap              # steps from idx up to the write head (oldest element)
+        crossing = (dist >= 1) & (dist <= K)
+        if not self.optimize_memory:
+            return ~((dist >= 1) & (dist < K))
+        return (~crossing) | ((dist == K) & ends)
+
+    def enable_mc_returns(self, discount: float, truncation_failure_penalty: bool | None = None) -> None:
+        """Make sample() also return the exact Monte-Carlo return of each chunk ("mc_return") and whether it is
+        usable ("mc_mask"), for critic_target == "mc" (see pretrain_critic_tcb705.py for why TD is not used)."""
+        self.mc_discount = float(discount)
+        if truncation_failure_penalty is not None:
+            self.truncation_failure_penalty = bool(truncation_failure_penalty)
+
+    def _dense_extra(self, idx: torch.Tensor, K: int, m: torch.Tensor) -> torch.Tensor:
+        """Discounted chunk-level sum of the dense shaping reward over the m non-terminal chunks after `idx`:
+        sum_{j<m} g^j * (shaping summed over chunk j) / norm. Chunk sums come from the per-episode exclusive cumsum."""
+        g = self.mc_discount
+        extra = torch.zeros(len(idx), dtype=torch.float32, device=self.storage_device)
+        for j in range(int(m.max().item()) if len(m) else 0):
+            active = (m > j).to(extra.dtype)
+            a = (idx + j * K) % self.capacity
+            b = (idx + (j + 1) * K) % self.capacity
+            extra += active * (g ** j) * (self.shaping_cum[b] - self.shaping_cum[a])
+        return extra / self.reward_normalization_constant
+
+    def _mc_targets(self, idx: torch.Tensor, action_chunk_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Chunk-level return from the chunk starting at `idx`, with chunk reward -1/norm, 0 on a successful terminal
+        chunk and terminal_failure_reward/norm on a failed one:  G = -(1/norm)(1-g^m)/(1-g) + g^m * R_term,
+        m = number of chunks before the terminal chunk = steps_to_end // K (terminal chunk starts at T-K)."""
+        g = self.mc_discount
+        rem = self.steps_to_end[idx].long()
+        oc = self.outcome[idx].long()
+        m = (rem // action_chunk_size).float()
+        step_r = -1.0 / self.reward_normalization_constant
+        fail_r = self.terminal_failure_reward / self.reward_normalization_constant
+        timeout_fails = self.truncation_failure_penalty
+        term = torch.where((oc == 2) | ((oc == 3) & timeout_fails), torch.tensor(fail_r), torch.tensor(0.0))
+        ret = step_r * (1 - g**m) / (1 - g) + (g**m) * term
+        if getattr(self, "has_shaping", False):
+            ret = ret + self._dense_extra(idx, action_chunk_size, m)
+        mask = ((oc == 1) | (oc == 2) | ((oc == 3) & timeout_fails)).float()
+        return ret, mask
+
+    def sample(self, batch_size: int, action_chunk_size: int = 50) -> BatchTransition:
+        """Sample a random batch of transitions and collate them into batched tensors."""
+        if not self.initialized:
+            raise RuntimeError("Cannot sample from an empty buffer. Add transitions first.")
+
+        batch_size = min(batch_size, self.size)
+        high = max(0, self.size - 1) if self.optimize_memory and self.size < self.capacity else self.size
+
+        valid_indices = []
+        collected_count = 0
+        max_retries = 200  # Safety hatch to prevent infinite loops
+        attempts = 0
+
+        # This while loop is to ensure frames are valid
+        while collected_count < batch_size:
+            if attempts >= max_retries:
+                raise RuntimeError(
+                    "Failed to sample enough valid chunks. Is action_chunk_size larger than your episodes?"
+                )
+            attempts += 1
+
+            # Only sample enough to fill the remaining needed batch size (times a safety factor)
+            remaining = batch_size - collected_count
+            idx = torch.randint(low=0, high=high, size=(4 * remaining,), device=self.storage_device)
+
+            if len(self.actions.shape) == 2 and action_chunk_size > 1:
+                # Use action_chunk_size - 1 if you don't want to check the final step's done flag
+                check_length = action_chunk_size - 1
+                chunk_indices = (idx.unsqueeze(1) + torch.arange(check_length, device=self.storage_device)) % self.capacity
+
+                chunk_dones = self.dones[chunk_indices] | self.truncateds[chunk_indices]
+                invalid_mask = chunk_dones.any(dim=1)
+                idx = idx[~invalid_mask]
+                # The chunk (and its next state) must lie inside the data actually written so far.
+                idx = idx[self._window_inside_data(idx, action_chunk_size)]
+
+            if len(idx) > 0:
+                valid_indices.append(idx)
+                collected_count += len(idx)
+
+        # Concatenate all collected indices and slice exactly to batch_size
+        idx = torch.cat(valid_indices)[:batch_size]
+
+        # Identify image keys that need augmentation
+        image_keys = [k for k in self.states if k.startswith(OBS_IMAGE)] if self.use_drq else []
+
+        # Does the chunk [idx, idx+K-1] end an episode? (chunk validity guarantees done/truncated only on its last step)
+        ends_episode = None
+        if len(self.actions.shape) == 2 and action_chunk_size > 1:
+            last = (idx + action_chunk_size - 1) % self.capacity
+            ends_episode = self.dones[last] | self.truncateds[last]
+
+        # Create batched state and next_state
+        batch_state = {}
+        batch_next_state = {}
+
+        # First pass: load all state tensors to target device
+        for key in self.states:
+            state_arr = self.states[key][idx]
+            if "images" in key:
+                state_arr = state_arr.to(torch.bfloat16)
+            batch_state[key] = state_arr.to(self.device)
+
+            if not self.optimize_memory:
+                # next_states holds the 1-step successor: take the one of the chunk's LAST step
+                last_idx = (idx + action_chunk_size - 1) % self.capacity
+                batch_next_state[key] = self.next_states[key][last_idx].to(self.device)
+            else:
+                # Memory-optimized approach - get next_state from the next index. If the chunk ends an episode
+                # (done/truncated on its last step) idx+K is the NEXT episode's first frame: use the last state instead.
+                next_idx = (idx + action_chunk_size) % self.capacity
+                if ends_episode is not None:
+                    last_idx = (idx + action_chunk_size - 1) % self.capacity
+                    next_idx = torch.where(ends_episode, last_idx, next_idx)
+                batch_next_state[key] = self.states[key][next_idx].to(self.device)
+
+        # Apply image augmentation in a batched way if needed
+        if self.use_drq and image_keys and False:
+            # Concatenate all images from state and next_state
+            all_images = []
+            for key in image_keys:
+                all_images.append(batch_state[key])
+                all_images.append(batch_next_state[key])
+
+            # Optimization: Batch all images and apply augmentation once
+            all_images_tensor = torch.cat(all_images, dim=0)
+            augmented_images = self.image_augmentation_function(all_images_tensor)
+
+            # Split the augmented images back to their sources
+            for i, key in enumerate(image_keys):
+                # Calculate offsets for the current image key:
+                # For each key, we have 2*batch_size images (batch_size for states, batch_size for next_states)
+                # States start at index i*2*batch_size and take up batch_size slots
+                batch_state[key] = augmented_images[i * 2 * batch_size : (i * 2 + 1) * batch_size]
+                # Next states start after the states at index (i*2+1)*batch_size and also take up batch_size slots
+                batch_next_state[key] = augmented_images[(i * 2 + 1) * batch_size : (i + 1) * 2 * batch_size]
+
+        # Sample actions - handle both pre-chunked and single actions
+        # Check if actions are already chunked (offline buffer: shape (N, chunk_size, action_dim))
+        # or single actions that need chunking (online buffer: shape (N, action_dim))
+        if len(self.actions.shape) == 3:
+            # Actions are already pre-chunked, just sample them directly
+            batch_actions = self.actions[idx].to(self.device)
+        elif action_chunk_size == 1:
+            # Single actions, no chunking needed
+            batch_actions = self.actions[idx].to(self.device)
+        else:  # len(self.actions.shape) == 2 and action_chunk_size > 1
+            # Create chunk indices from valid starting positions (idx has already been filtered)
+            chunk_indices = (
+                idx.unsqueeze(1) + torch.arange(action_chunk_size, device=self.storage_device)
+            ) % self.capacity
+            batch_actions = self.actions[chunk_indices].to(self.device)
+
+        # Handle rewards and dones with lookahead awareness
+        if len(self.actions.shape) == 2 and action_chunk_size > 1:
+            # Window = the steps this chunk executes (idx .. idx+K-1). The original code shifted it by one chunk
+            # (idx+K .. idx+2K-1), crediting the success one chunk early and bootstrapping the terminal chunk
+            # from the next episode's first frame.
+            lookahead_window = (
+                idx.unsqueeze(1) + torch.arange(action_chunk_size, device=self.storage_device)
+            ) % self.capacity
+
+            # Get max reward and any done in the lookahead window
+            batch_rewards = self.rewards[lookahead_window].max(dim=1)[0].to(self.device)
+            batch_dones = self.dones[lookahead_window].any(dim=1).float().to(self.device)
+
+        else:
+            # No chunking - use standard logic
+            batch_rewards = self.rewards[idx].to(self.device)
+            batch_dones = self.dones[idx].to(self.device).float()
+
+        # Apply reward transformation
+        new_rewards = torch.full_like(batch_rewards, -1.0)
+        # Success case: Done and Reward=1 -> 0
+        success_mask = (batch_dones > 0.5) & (batch_rewards > 0.5)
+        new_rewards[success_mask] = 0.0
+        # Failure case: Done and Reward=0 -> terminal_failure_reward
+        failure_mask = (batch_dones > 0.5) & (batch_rewards < 0.5)
+        new_rewards[failure_mask] = self.terminal_failure_reward
+        if self.truncation_failure_penalty and ends_episode is not None:
+            # Timeout (truncated, not success) is treated as a failed terminal: penalty + no bootstrap
+            trunc_last = self.truncateds[(idx + action_chunk_size - 1) % self.capacity].to(self.device)
+            timeout_mask = trunc_last & (batch_dones < 0.5)
+            new_rewards[timeout_mask] = self.terminal_failure_reward
+            batch_dones = torch.where(timeout_mask, torch.ones_like(batch_dones), batch_dones)
+
+        # Normalize
+        batch_rewards = new_rewards / self.reward_normalization_constant
+
+        batch_truncateds = self.truncateds[idx].to(self.device).float()
+
+        # Sample complementary_info if available
+        batch_complementary_info = None
+        if self.has_complementary_info:
+            batch_complementary_info = {}
+            for key in self.complementary_info_keys:
+                batch_complementary_info[key] = self.complementary_info[key][idx].to(self.device)
+
+        out = BatchTransition(
+            state=batch_state,
+            action=batch_actions,
+            reward=batch_rewards,
+            next_state=batch_next_state,
+            done=batch_dones,
+            truncated=batch_truncateds,
+            complementary_info=batch_complementary_info,
+        )
+        if self.mc_discount is not None:
+            if hasattr(self, "steps_to_end"):
+                mc_ret, mc_mask = self._mc_targets(idx, action_chunk_size)
+            else:   # buffer restored from a cache that predates MC bookkeeping: no usable targets
+                mc_ret, mc_mask = torch.zeros(len(idx)), torch.zeros(len(idx))
+            out["mc_return"] = mc_ret.to(self.device)
+            out["mc_mask"] = mc_mask.to(self.device)
+        return out
+
+    def get_iterator(
+        self,
+        batch_size: int,
+        async_prefetch: bool = True,
+        queue_size: int = 2,
+        action_chunk_size: int = 50,
+    ):
+        """
+        Creates an infinite iterator that yields batches of transitions.
+        Will automatically restart when internal iterator is exhausted.
+
+        Args:
+            batch_size (int): Size of batches to sample
+            async_prefetch (bool): Whether to use asynchronous prefetching with threads (default: True)
+            queue_size (int): Number of batches to prefetch (default: 2)
+            action_chunk_size (int): Number of future actions to sample (default: 50)
+
+        Yields:
+            BatchTransition: Batched transitions
+        """
+        while True:  # Create an infinite loop
+            if async_prefetch:
+                # Get the standard iterator
+                iterator = self._get_async_iterator(
+                    queue_size=queue_size, batch_size=batch_size, action_chunk_size=action_chunk_size
+                )
+            else:
+                iterator = self._get_naive_iterator(
+                    batch_size=batch_size, queue_size=queue_size, action_chunk_size=action_chunk_size
+                )
+
+            # Yield all items from the iterator
+            with suppress(StopIteration):
+                yield from iterator
+
+    def _get_async_iterator(self, batch_size: int, queue_size: int = 2, action_chunk_size: int = 50):
+        """
+        Create an iterator that continuously yields prefetched batches in a
+        background thread. The design is intentionally simple and avoids busy
+        waiting / complex state management.
+
+        Args:
+            batch_size (int): Size of batches to sample.
+            queue_size (int): Maximum number of prefetched batches to keep in
+                memory.
+            action_chunk_size (int): Number of future actions to sample.
+
+        Yields:
+            BatchTransition: A batch sampled from the replay buffer.
+        """
+        import queue
+        import threading
+
+        data_queue: queue.Queue = queue.Queue(maxsize=queue_size)
+        shutdown_event = threading.Event()
+
+        def producer() -> None:
+            """Continuously put sampled batches into the queue until shutdown."""
+            while not shutdown_event.is_set():
+                try:
+                    batch = self.sample(batch_size, action_chunk_size=action_chunk_size)
+                    # The timeout ensures the thread unblocks if the queue is full
+                    # and the shutdown event gets set meanwhile.
+                    data_queue.put(batch, block=True, timeout=0.5)
+                except queue.Full:
+                    # Queue is full – loop again (will re-check shutdown_event)
+                    continue
+                except Exception:
+                    # Surface any unexpected error and terminate the producer.
+                    shutdown_event.set()
+
+        producer_thread = threading.Thread(target=producer, daemon=True)
+        producer_thread.start()
+
+        try:
+            while not shutdown_event.is_set():
+                try:
+                    yield data_queue.get(block=True)
+                except Exception:
+                    # If the producer already set the shutdown flag we exit.
+                    if shutdown_event.is_set():
+                        break
+        finally:
+            shutdown_event.set()
+            # Drain the queue quickly to help the thread exit if it's blocked on `put`.
+            while not data_queue.empty():
+                _ = data_queue.get_nowait()
+            # Give the producer thread a bit of time to finish.
+            producer_thread.join(timeout=1.0)
+
+    def _get_naive_iterator(self, batch_size: int, queue_size: int = 2, action_chunk_size: int = 50):
+        """
+        Creates a simple non-threaded iterator that yields batches.
+
+        Args:
+            batch_size (int): Size of batches to sample
+            queue_size (int): Number of initial batches to prefetch
+            action_chunk_size (int): Number of future actions to sample
+
+        Yields:
+            BatchTransition: Batch transitions
+        """
+        import collections
+
+        queue = collections.deque()
+
+        def enqueue(n):
+            for _ in range(n):
+                data = self.sample(batch_size, action_chunk_size=action_chunk_size)
+                queue.append(data)
+
+        enqueue(queue_size)
+        while queue:
+            yield queue.popleft()
+            enqueue(1)
+
+    @classmethod
+    def from_cache(
+        cls,
+        cache_dir: str | Path,
+        device: str = "cuda:0",
+        image_augmentation_function: Callable | None = None,
+        use_drq: bool = True,
+        reward_normalization_constant: float = 1.0,
+        terminal_failure_reward: float = -1.0,
+    ) -> "ReplayBuffer":
+        """
+        Load a ReplayBuffer from pre-decoded memmap cache files.
+
+        Image data stays memory-mapped (OS pages in on demand), while
+        non-image data is loaded into RAM (small enough to fit easily).
+        """
+        cache_dir = Path(cache_dir)
+        meta_path = cache_dir / "metadata.json"
+        if not meta_path.exists():
+            raise FileNotFoundError(f"No metadata.json in {cache_dir}")
+
+        with open(meta_path) as f:
+            meta = json.load(f)
+
+        num_transitions = meta["num_transitions"]
+        state_keys = meta["state_keys"]
+        image_keys = meta["image_keys"]
+        non_image_state_keys = meta["non_image_state_keys"]
+
+        logger.info(f"Loading buffer cache from {cache_dir} ({num_transitions} transitions)")
+
+        replay_buffer = cls(
+            capacity=num_transitions,
+            device=device,
+            state_keys=state_keys,
+            image_augmentation_function=image_augmentation_function,
+            use_drq=use_drq,
+            storage_device="cpu",
+            optimize_memory=True,
+            reward_normalization_constant=reward_normalization_constant,
+            terminal_failure_reward=terminal_failure_reward,
+        )
+
+        def _sanitize(key: str) -> str:
+            return key.replace("/", "_")
+
+        def _load_memmap(key: str, shape: tuple, as_torch_dtype: torch.dtype | None = None) -> torch.Tensor:
+            safe_key = _sanitize(key)
+            bin_path = cache_dir / f"{safe_key}.bin"
+            dtype_str = meta["dtypes"][safe_key]
+            np_dtype = np.dtype(dtype_str)
+            full_shape = tuple([num_transitions] + meta["shapes"][safe_key]) if meta["shapes"][safe_key] else (num_transitions,)
+            mm = np.memmap(str(bin_path), dtype=np_dtype, mode="c", shape=full_shape)
+            t = torch.from_numpy(mm)
+            if as_torch_dtype is not None and np_dtype == np.uint16:
+                t = t.view(as_torch_dtype)
+            return t
+
+        def _load_small(key: str, clone: bool = True, as_torch_dtype: torch.dtype | None = None) -> torch.Tensor:
+            t = _load_memmap(key, (), as_torch_dtype=as_torch_dtype)
+            return t.clone() if clone else t
+
+        # Image keys: keep as memmap-backed tensors
+        replay_buffer.states = {}
+        for key in image_keys:
+            replay_buffer.states[key] = _load_memmap(key, (), as_torch_dtype=torch.bfloat16)
+            logger.info(f"  {key}: memmap {replay_buffer.states[key].shape}")
+
+        # Non-image state: small, clone into RAM
+        for key in non_image_state_keys:
+            replay_buffer.states[key] = _load_small(key, clone=True, as_torch_dtype=torch.bfloat16)
+            logger.info(f"  {key}: RAM {replay_buffer.states[key].shape}")
+
+        # optimize_memory=True: next_states is just a reference
+        replay_buffer.next_states = replay_buffer.states
+
+        # Actions, rewards, dones -- small, load into RAM
+        replay_buffer.actions = _load_small("actions", clone=True, as_torch_dtype=torch.bfloat16)
+        replay_buffer.rewards = _load_small("rewards", clone=True, as_torch_dtype=torch.bfloat16)
+        replay_buffer.dones = _load_small("dones", clone=True).to(torch.bool)
+        replay_buffer.truncateds = _load_small("truncateds", clone=True).to(torch.bool)
+        replay_buffer.episode_ends = _load_small("episode_ends", clone=True).to(torch.bool)
+
+        # Complementary info
+        comp_keys = meta.get("complementary_info_keys", [])
+        has_golden = meta.get("inject_golden", False)
+
+        all_comp_keys = []
+        for k in comp_keys:
+            safe = _sanitize(f"complementary_info.{k}")
+            if (cache_dir / f"{safe}.bin").exists():
+                all_comp_keys.append(k)
+        if has_golden and "is_golden" not in all_comp_keys:
+            safe = _sanitize("complementary_info.is_golden")
+            if (cache_dir / f"{safe}.bin").exists():
+                all_comp_keys.append("is_golden")
+
+        replay_buffer.has_complementary_info = len(all_comp_keys) > 0
+        replay_buffer.complementary_info_keys = list(all_comp_keys)
+        replay_buffer.complementary_info = {}
+
+        for k in all_comp_keys:
+            full_key = f"complementary_info.{k}"
+            replay_buffer.complementary_info[k] = _load_small(
+                full_key, clone=True, as_torch_dtype=torch.bfloat16
+            )
+            logger.info(f"  complementary_info.{k}: {replay_buffer.complementary_info[k].shape}")
+
+        replay_buffer.size = num_transitions
+        replay_buffer.position = num_transitions % replay_buffer.capacity
+        replay_buffer.initialized = True
+
+        logger.info(f"Buffer loaded from cache: {num_transitions} transitions, memmap images, RAM non-image data")
+        return replay_buffer
+
+    @staticmethod
+    def _dataset_fingerprint(dataset: LeRobotDataset) -> str:
+        key = f"{dataset.root}|{dataset.meta.total_frames}|{dataset.meta.total_episodes}"
+        return hashlib.sha256(key.encode()).hexdigest()[:16]
+
+    @classmethod
+    def find_cache(cls, dataset: LeRobotDataset, cache_dir: str | Path) -> Path | None:
+        """Check if a valid cache exists for this dataset."""
+        cache_dir = Path(cache_dir)
+        fingerprint = cls._dataset_fingerprint(dataset)
+        candidate = cache_dir / fingerprint
+        meta_path = candidate / "metadata.json"
+        if not meta_path.exists():
+            return None
+        with open(meta_path) as f:
+            meta = json.load(f)
+        if meta.get("fingerprint") != fingerprint:
+            return None
+        if meta.get("num_transitions", 0) == 0:
+            return None
+        return candidate
+
+    @classmethod
+    def from_lerobot_dataset(
+        cls,
+        lerobot_dataset: LeRobotDataset,
+        device: str = "cuda:0",
+        state_keys: Sequence[str] | None = None,
+        capacity: int | None = None,
+        image_augmentation_function: Callable | None = None,
+        use_drq: bool = True,
+        storage_device: str = "cpu",
+        optimize_memory: bool = False,
+        reward_normalization_constant: float = 1.0,
+        terminal_failure_reward: float = -1.0,
+        inject_complementary_info: dict | None = None,
+        cache_dir: str | Path | None = None,
+    ) -> "ReplayBuffer":
+        """
+        Convert a LeRobotDataset into a ReplayBuffer.
+
+        Args:
+            lerobot_dataset (LeRobotDataset): The dataset to convert.
+            device (str): The device for sampling tensors. Defaults to "cuda:0".
+            state_keys (Sequence[str] | None): The list of keys that appear in `state` and `next_state`.
+            capacity (int | None): Buffer capacity. If None, uses dataset length.
+            action_mask (Sequence[int] | None): Indices of action dimensions to keep.
+            image_augmentation_function (Callable | None): Function for image augmentation.
+                If None, uses default random shift with pad=4.
+            use_drq (bool): Whether to use DrQ image augmentation when sampling.
+            storage_device (str): Device for storing tensor data. Using "cpu" saves GPU memory.
+            optimize_memory (bool): If True, reduces memory usage by not duplicating state data.
+
+        Returns:
+            ReplayBuffer: The replay buffer with dataset transitions.
+        """
+        # Check for memmap cache before doing the expensive video decode
+        if cache_dir is not None:
+            cached = cls.find_cache(lerobot_dataset, cache_dir)
+            if cached is not None:
+                logger.info(f"Found memmap cache at {cached}, loading from disk...")
+                return cls.from_cache(
+                    cache_dir=cached,
+                    device=device,
+                    image_augmentation_function=image_augmentation_function,
+                    use_drq=use_drq,
+                    reward_normalization_constant=reward_normalization_constant,
+                    terminal_failure_reward=terminal_failure_reward,
+                )
+            else:
+                logger.info(f"No valid cache found in {cache_dir}, falling back to video decode")
+
+        if capacity is None:
+            capacity = len(lerobot_dataset)
+
+        if capacity < len(lerobot_dataset):
+            raise ValueError(
+                "The capacity of the ReplayBuffer must be greater than or equal to the length of the LeRobotDataset."
+            )
+
+        # Create replay buffer with image augmentation and DrQ settings
+        replay_buffer = cls(
+            capacity=capacity,
+            device=device,
+            state_keys=state_keys,
+            image_augmentation_function=image_augmentation_function,
+            use_drq=use_drq,
+            storage_device=storage_device,
+            optimize_memory=optimize_memory,
+            reward_normalization_constant=reward_normalization_constant,
+            terminal_failure_reward=terminal_failure_reward,
+        )
+
+        # Process dataset transitions one at a time to save memory
+        transition_generator = cls._lerobotdataset_to_transitions_generator(
+            dataset=lerobot_dataset,
+            state_keys=state_keys,
+            inject_complementary_info=inject_complementary_info,
+        )
+
+        # Get first transition for initialization
+        first_transition = next(transition_generator, None)
+
+        if first_transition is not None:
+            # Resize images in first transition BEFORE initializing storage
+            # This ensures buffer allocates correct size (224x224) not original size (640x480)
+            import torchvision.transforms.functional as F_vision  # noqa: N812
+
+            expected_height, expected_width = 224, 224
+
+            first_state = {}
+            for k, v in first_transition["state"].items():
+                tensor = v.to(device)
+                if "images" in k and tensor.shape[-2:] != (expected_height, expected_width):
+                    tensor = F_vision.resize(tensor, (expected_height, expected_width))
+                    tensor = tensor.clamp(0.0, 1.0)
+                first_state[k] = tensor
+
+            first_action = first_transition[ACTION].to(device)
+
+            # Get complementary info if available
+            first_complementary_info = None
+            if (
+                "complementary_info" in first_transition
+                and first_transition["complementary_info"] is not None
+            ):
+                first_complementary_info = {
+                    k: v.to(device) for k, v in first_transition["complementary_info"].items()
+                }
+
+            replay_buffer._initialize_storage(
+                state=first_state, action=first_action, complementary_info=first_complementary_info
+            )
+
+            # Process first transition
+            data = first_transition
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    for key, tensor in v.items():
+                        # Convert images and other state data to bfloat16
+                        if "images" in key:
+                            # Resize images to 224x224 before storing (offline dataset may have different size)
+                            import torchvision.transforms.functional as F_vision  # noqa: N812
+
+                            expected_height, expected_width = 224, 224
+                            if tensor.shape[-2:] != (expected_height, expected_width):
+                                tensor = F_vision.resize(tensor, (expected_height, expected_width))
+                                tensor = tensor.clamp(0.0, 1.0)
+                            v[key] = tensor.to(dtype=torch.bfloat16, device=storage_device)
+                        else:
+                            v[key] = tensor.to(dtype=torch.bfloat16, device=storage_device)
+                elif isinstance(v, torch.Tensor):
+                    # Convert action and other tensors to bfloat16
+                    data[k] = v.to(dtype=torch.bfloat16, device=storage_device)
+
+            replay_buffer.add(
+                state=data["state"],
+                action=data[ACTION],
+                reward=data["reward"],
+                next_state=data["next_state"],
+                done=data["done"],
+                truncated=False,
+                complementary_info=data.get("complementary_info", None),
+            )
+
+        # Process remaining transitions one at a time
+        for _i, data in enumerate(transition_generator):
+            for k, v in data.items():
+                if isinstance(v, dict):
+                    for key, tensor in v.items():
+                        # Convert images and other state data to bfloat16
+                        if "images" in key:
+                            # Resize images to 224x224 before storing (offline dataset may have different size)
+                            import torchvision.transforms.functional as F_vision  # noqa: N812
+
+                            expected_height, expected_width = 224, 224
+                            if tensor.shape[-2:] != (expected_height, expected_width):
+                                tensor = F_vision.resize(tensor, (expected_height, expected_width))
+                                tensor = tensor.clamp(0.0, 1.0)
+                            v[key] = tensor.to(dtype=torch.bfloat16, device=storage_device)
+                        else:
+                            v[key] = tensor.to(dtype=torch.bfloat16, device=storage_device)
+                elif isinstance(v, torch.Tensor):
+                    # Convert action and other tensors to bfloat16
+                    data[k] = v.to(dtype=torch.bfloat16, device=storage_device)
+
+            action = data[ACTION]
+
+            replay_buffer.add(
+                state=data["state"],
+                action=action,
+                reward=data["reward"],
+                next_state=data["next_state"],
+                done=data["done"],
+                truncated=False,  # NOTE: Truncation are not supported yet in lerobot dataset
+                complementary_info=data.get("complementary_info", None),
+            )
+
+        return replay_buffer
+
+    def to_lerobot_dataset(
+        self,
+        repo_id: str,
+        fps=1,
+        root=None,
+        task_name="from_replay_buffer",
+    ) -> LeRobotDataset:
+        """
+        Converts all transitions in this ReplayBuffer into a single LeRobotDataset object.
+        """
+        if self.size == 0:
+            raise ValueError("The replay buffer is empty. Cannot convert to a dataset.")
+
+        # Create features dictionary for the dataset
+        features = {
+            "index": {"dtype": "int64", "shape": [1]},  # global index across episodes
+            "episode_index": {"dtype": "int64", "shape": [1]},  # which episode
+            "frame_index": {"dtype": "int64", "shape": [1]},  # index inside an episode
+            "timestamp": {"dtype": "float32", "shape": [1]},  # for now we store dummy
+            "task_index": {"dtype": "int64", "shape": [1]},
+        }
+
+        # Add "action"
+        sample_action = self.actions[0]
+        act_info = guess_feature_info(t=sample_action, name=ACTION)
+        features[ACTION] = act_info
+
+        # Add "reward" and "done"
+        features[REWARD] = {"dtype": "float32", "shape": (1,)}
+        features[DONE] = {"dtype": "bool", "shape": (1,)}
+
+        # Add state keys
+        for key in self.states:
+            sample_val = self.states[key][0]
+            f_info = guess_feature_info(t=sample_val, name=key)
+            features[key] = f_info
+
+        # Add complementary_info keys if available
+        if self.has_complementary_info:
+            for key in self.complementary_info_keys:
+                sample_val = self.complementary_info[key][0]
+                if isinstance(sample_val, torch.Tensor) and sample_val.ndim == 0:
+                    sample_val = sample_val.unsqueeze(0)
+                f_info = guess_feature_info(t=sample_val, name=f"complementary_info.{key}")
+                features[f"complementary_info.{key}"] = f_info
+
+        # Create an empty LeRobotDataset
+        lerobot_dataset = LeRobotDataset.create(
+            repo_id=repo_id,
+            fps=fps,
+            root=root,
+            robot_type=None,
+            features=features,
+            use_videos=True,
+        )
+
+        # Start writing images if needed
+        lerobot_dataset.start_image_writer(num_processes=0, num_threads=3)
+
+        # Convert transitions into episodes and frames
+
+        for idx in range(self.size):
+            actual_idx = (self.position - self.size + idx) % self.capacity
+
+            frame_dict = {}
+
+            # Fill the data for state keys
+            for key in self.states:
+                frame_dict[key] = self.states[key][actual_idx].cpu()
+
+            # Fill action, reward, done
+            frame_dict[ACTION] = self.actions[actual_idx].cpu()
+            frame_dict[REWARD] = torch.tensor([self.rewards[actual_idx]], dtype=torch.float32).cpu()
+            frame_dict[DONE] = torch.tensor([self.dones[actual_idx]], dtype=torch.bool).cpu()
+            frame_dict["task"] = task_name
+
+            # Add complementary_info if available
+            if self.has_complementary_info:
+                for key in self.complementary_info_keys:
+                    val = self.complementary_info[key][actual_idx]
+                    # Convert tensors to CPU
+                    if isinstance(val, torch.Tensor):
+                        if val.ndim == 0:
+                            val = val.unsqueeze(0)
+                        frame_dict[f"complementary_info.{key}"] = val.cpu()
+                    # Non-tensor values can be used directly
+                    else:
+                        frame_dict[f"complementary_info.{key}"] = val
+
+            # Add to the dataset's buffer
+            lerobot_dataset.add_frame(frame_dict)
+
+            # If we reached an episode boundary, call save_episode, reset counters
+            if self.dones[actual_idx] or self.truncateds[actual_idx]:
+                lerobot_dataset.save_episode()
+
+        # Save any remaining frames in the buffer
+        if lerobot_dataset.episode_buffer["size"] > 0:
+            lerobot_dataset.save_episode()
+
+        lerobot_dataset.stop_image_writer()
+        lerobot_dataset.finalize()
+
+        return lerobot_dataset
+
+    @staticmethod
+    def _lerobotdataset_to_transitions_generator(
+        dataset: LeRobotDataset,
+        state_keys: Sequence[str] | None = None,
+        inject_complementary_info: dict | None = None,
+    ):
+        """
+        Generator version that yields RL transitions one at a time to save memory.
+
+        Args:
+            dataset (LeRobotDataset): The dataset to convert.
+            state_keys (Sequence[str] | None): The dataset keys to include in 'state' and 'next_state'.
+
+        Yields:
+            Transition: One transition at a time.
+        """
+        if state_keys is None:
+            raise ValueError("State keys must be provided when converting LeRobotDataset to Transitions.")
+
+        num_frames = len(dataset)
+        if num_frames == 0:
+            return
+
+        # Check if the dataset has "next.done" key
+        sample = dataset[0]
+        has_done_key = DONE in sample
+
+        # Check for complementary_info keys
+        complementary_info_keys = [key for key in sample if key.startswith("complementary_info.")]
+        if "subtask_index" in sample:
+            complementary_info_keys.append("subtask_index")
+
+        if inject_complementary_info:
+            for k in inject_complementary_info:
+                if k not in complementary_info_keys:
+                    complementary_info_keys.append(k)
+
+        has_complementary_info = len(complementary_info_keys) > 0
+
+        # If not, we need to infer it from episode boundaries
+        if not has_done_key:
+            print("'next.done' key not found in dataset. Inferring from episode boundaries...")
+
+        import multiprocessing
+
+        from torch.utils.data import DataLoader
+
+        num_workers = min(4, multiprocessing.cpu_count() or 1)
+        loader = DataLoader(
+            dataset,
+            batch_size=None,
+            num_workers=num_workers,
+            prefetch_factor=2 if num_workers > 0 else None,
+        )
+
+        def process_sample(current_sample, next_sample, is_last):
+            # ----- 1) Current state -----
+            current_state: dict[str, torch.Tensor] = {}
+            for key in state_keys:
+                val = current_sample[key]
+                current_state[key] = val.unsqueeze(0)  # Add batch dimension
+
+            # ----- 2) Action -----
+            action = current_sample[ACTION]
+
+            # CRITICAL FIX: Handle pre-chunked actions from dataset
+            # If the dataset was loaded with delta_indices (e.g., [0, 1, ..., 49]),
+            # actions will be shape [50, 6] instead of [6]
+            # We only want the FIRST action to keep buffer storage simple and consistent
+            if action.ndim == 2:  # Shape is [chunk_size, action_dim]
+                action = action[0]  # Extract first timestep only  → shape [action_dim]
+
+            action = action.unsqueeze(0)  # Add batch dimension → shape [1, action_dim]
+
+            # ----- 3) Determine done flag -----
+            if has_done_key:
+                done = bool(current_sample[DONE].item())
+            else:
+                # If this is the last frame or if next frame is in a different episode, mark as done
+                done = False
+                if is_last or next_sample["episode_index"] != current_sample["episode_index"]:
+                    done = True
+
+            # Reward is inferred from done if not present
+            if REWARD in current_sample:
+                reward = current_sample[REWARD].item()
+            else:
+                reward = 1.0 if done else 0.0
+
+            # TODO: (azouitine) Handle truncation (using the same value as done for now)
+            truncated = done
+
+            # ----- 4) Next state -----
+            # If not done and the next sample is in the same episode, we pull the next sample's state.
+            # Otherwise (done=True or next sample crosses to a new episode), next_state = current_state.
+            next_state = current_state  # default
+            if not done and not is_last:
+                if next_sample["episode_index"] == current_sample["episode_index"]:
+                    # Build next_state from the same keys
+                    next_state_data: dict[str, torch.Tensor] = {}
+                    for key in state_keys:
+                        val = next_sample[key]
+                        next_state_data[key] = val.unsqueeze(0)  # Add batch dimension
+                    next_state = next_state_data
+
+            # ----- 5) Complementary info (if available) -----
+
+            complementary_info = None
+            if has_complementary_info:
+                complementary_info = {}
+                for key in complementary_info_keys:
+                    # Strip the "complementary_info." prefix to get the actual key
+                    if key.startswith("complementary_info."):
+                        clean_key = key[len("complementary_info.") :]
+                    else:
+                        clean_key = key
+
+                    if inject_complementary_info is not None and clean_key in inject_complementary_info:
+                        val = inject_complementary_info[clean_key]
+                        if isinstance(val, bool):
+                            val = torch.tensor(val, dtype=torch.bool)
+                        elif isinstance(val, float):
+                            val = torch.tensor(val, dtype=torch.float32)
+                        elif hasattr(val, "dtype"): # Already a tensor
+                            pass
+                        else:
+                            val = torch.tensor(val)
+                    else:
+                        val = current_sample[key]
+
+                    # Handle tensor and non-tensor values differently
+                    if isinstance(val, torch.Tensor):
+                        complementary_info[clean_key] = val.unsqueeze(0)  # Add batch dimension
+                    else:
+                        # For non-tensor values, use directly
+                        complementary_info[clean_key] = val
+
+            # ----- Construct and yield the Transition -----
+            return Transition(
+                state=current_state,
+                action=action,
+                reward=reward,
+                next_state=next_state,
+                done=done,
+                truncated=truncated,
+                complementary_info=complementary_info,
+            )
+
+        iterator = iter(loader)
+        try:
+            prev_sample = next(iterator)
+        except StopIteration:
+            return
+
+        for current_sample in tqdm(iterator, total=num_frames - 1):
+            yield process_sample(prev_sample, current_sample, is_last=False)
+            prev_sample = current_sample
+
+        yield process_sample(prev_sample, None, is_last=True)
+
+
+# Utility function to guess shapes/dtypes from a tensor
+def guess_feature_info(t, name: str):
+    """
+    Return a dictionary with the 'dtype' and 'shape' for a given tensor or scalar value.
+    If it looks like a 3D (C,H,W) shape, we might consider it an 'image'.
+    Otherwise default to appropriate dtype for numeric.
+    """
+
+    shape = tuple(t.shape)
+    # Basic guess: if we have exactly 3 dims and shape[0] in {1, 3}, guess 'image'
+    if len(shape) == 3 and shape[0] in [1, 3]:
+        return {
+            "dtype": "image",
+            "shape": shape,
+        }
+    else:
+        # Otherwise treat as numeric
+        return {
+            "dtype": "float32",
+            "shape": shape,
+        }
+
+
+def concatenate_batch_transitions(
+    left_batch_transitions: BatchTransition, right_batch_transition: BatchTransition
+) -> BatchTransition:
+    """
+    Concatenates two BatchTransition objects into one.
+
+    This function merges the right BatchTransition into the left one by concatenating
+    all corresponding tensors along dimension 0. The operation modifies the left_batch_transitions
+    in place and also returns it.
+
+    Args:
+        left_batch_transitions (BatchTransition): The first batch to concatenate and the one
+            that will be modified in place.
+        right_batch_transition (BatchTransition): The second batch to append to the first one.
+
+    Returns:
+        BatchTransition: The concatenated batch (same object as left_batch_transitions).
+
+    Warning:
+        This function modifies the left_batch_transitions object in place.
+    """
+    # Concatenate state fields
+    left_batch_transitions["state"] = {
+        key: torch.cat(
+            [left_batch_transitions["state"][key], right_batch_transition["state"][key]],
+            dim=0,
+        )
+        for key in left_batch_transitions["state"]
+    }
+
+    # Concatenate basic fields
+    left_batch_transitions[ACTION] = torch.cat(
+        [left_batch_transitions[ACTION][:, :, :ACTION_DIM], right_batch_transition[ACTION]], dim=0
+    )
+    left_batch_transitions["reward"] = torch.cat(
+        [left_batch_transitions["reward"], right_batch_transition["reward"]], dim=0
+    )
+
+    # Concatenate next_state fields
+    left_batch_transitions["next_state"] = {
+        key: torch.cat(
+            [left_batch_transitions["next_state"][key], right_batch_transition["next_state"][key]],
+            dim=0,
+        )
+        for key in left_batch_transitions["next_state"]
+    }
+
+    # Concatenate done and truncated fields
+    left_batch_transitions["done"] = torch.cat(
+        [left_batch_transitions["done"], right_batch_transition["done"]], dim=0
+    )
+    left_batch_transitions["truncated"] = torch.cat(
+        [left_batch_transitions["truncated"], right_batch_transition["truncated"]],
+        dim=0,
+    )
+    for _k in ("mc_return", "mc_mask"):
+        if _k in left_batch_transitions and _k in right_batch_transition:
+            left_batch_transitions[_k] = torch.cat([left_batch_transitions[_k], right_batch_transition[_k]], dim=0)
+
+    # Handle complementary_info
+    left_info = left_batch_transitions.get("complementary_info")
+    right_info = right_batch_transition.get("complementary_info")
+
+    # If both are None, nothing to do
+    if left_info is None and right_info is None:
+        return left_batch_transitions
+
+    # Ensure left_batch_transitions has a complementary_info dict
+    if left_info is None:
+        left_info = {}
+        left_batch_transitions["complementary_info"] = left_info
+
+    # If right_info is None, treat as empty dict for key iteration
+    if right_info is None:
+        right_info = {}
+
+    # Calculate batch sizes to determine padding size
+    # We use the 'reward' field as reference for batch size of each part
+    # Note: left_batch_transitions['reward'] is ALREADY concatenated, so we need to derive sizes differently.
+    # The 'state' concatenation loop assumes keys match, but 'action' concatenation line 932
+    # uses slicing on left and right.
+    # We can infer the size of 'right' from right_batch_transition['reward'].shape[0]
+    # And total size from left_batch_transitions['reward'].shape[0]
+    total_len = left_batch_transitions["reward"].shape[0]
+    right_len = right_batch_transition["reward"].shape[0]
+    left_len = total_len - right_len
+
+    # Get union of all keys
+    all_keys = set(left_info.keys()) | set(right_info.keys())
+
+    for key in all_keys:
+        left_val = left_info.get(key)
+        right_val = right_info.get(key)
+
+        # 1. Present in both
+        if left_val is not None and right_val is not None:
+             left_info[key] = torch.cat([left_val, right_val], dim=0)
+
+        # 2. Present only in Right (Missing in Left) -> Pad Left
+        elif left_val is None:
+            # Create padding for left
+            # right_val shape: (right_len, ...)
+            # padding shape: (left_len, ...) + right_val.shape[1:]
+            shape = (left_len,) + right_val.shape[1:]
+            padding = torch.zeros(shape, dtype=right_val.dtype, device=right_val.device)
+            left_info[key] = torch.cat([padding, right_val], dim=0)
+
+        # 3. Present only in Left (Missing in Right) -> Pad Right
+        elif right_val is None:
+            # Create padding for right
+            # left_val represents the ORIGINAL left value (before any concatenation)
+            # Wait! 'left_info' is a mutable reference to the dictionary in 'left_batch_transitions'.
+            # Since we haven't modified 'left_info[key]' yet in this loop, 'left_val' IS the original tensor from the left batch.
+            shape = (right_len,) + left_val.shape[1:]
+            padding = torch.zeros(shape, dtype=left_val.dtype, device=left_val.device)
+            left_info[key] = torch.cat([left_val, padding], dim=0)
+            left_info[key] = torch.cat([left_val, padding], dim=0)
+
+    return left_batch_transitions

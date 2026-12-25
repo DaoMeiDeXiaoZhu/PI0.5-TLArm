@@ -1,0 +1,4 @@
+# 暂无请求
+---
+string name # 自检部分名称
+string[] check_abnormal_info # 列表为空表示自检成功

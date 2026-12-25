@@ -1,0 +1,7 @@
+int32 servo_id
+---
+bool response_stat
+string name
+uint32 pose
+uint32 work_mode
+uint16 error_stat

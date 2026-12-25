@@ -1,0 +1,59 @@
+task_name: "single_arm_pick_place"
+language_instruction: "pick up snack and place it inside the yellow taped area"
+robot_mode: "single_arm"
+pipeline_version: "tcb710-joint-target-state8-v1"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_joint_target_state8_smooth_gripper"
+  repo_id: "local/tcb710_hdf5_joint_target_dual_d435_30hz_state8_smooth_gripper"
+  fps: 30
+
+observation:
+  images:
+    - "observation.images.top"
+    - "observation.images.wrist"
+  state:
+    dim: 8
+    type: "7 joint angles in rad + gripper opening"
+    names:
+      - "joint_1_rad"
+      - "joint_2_rad"
+      - "joint_3_rad"
+      - "joint_4_rad"
+      - "joint_5_rad"
+      - "joint_6_rad"
+      - "joint_7_rad"
+      - "gripper_opening"
+
+action:
+  dim: 8
+  type: "next-frame target joint angles in rad + target gripper opening"
+  names:
+    - "target_joint_1_rad"
+    - "target_joint_2_rad"
+    - "target_joint_3_rad"
+    - "target_joint_4_rad"
+    - "target_joint_5_rad"
+    - "target_joint_6_rad"
+    - "target_joint_7_rad"
+    - "target_gripper_opening"
+  gripper_semantics:
+    open: 1
+    close: 0
+
+control:
+  fps: 30
+  n_obs_steps: 1
+  obs_step_stride: 1
+  chunk_size: 50
+  n_action_steps: 50
+
+safety:
+  max_joint_delta_deg: "none"
+  joint_target_smoothing_alpha: 1.0
+  max_published_joint_step_deg: 0
+  joint_target_deadband_deg: 0
+  max_policy_observation_age_sec: 0.5
+  close_confirm_plans: 1
+  open_confirm_plans: 1
+  stop_after_release_steps: 150

@@ -1,0 +1,32 @@
+checkpoint:
+  run_dir: "/home/ubuntu/lz/tcb_pi05_pipeline/outputs/lerobot/pi05_tcb710_joint_target_state8_obs1_30hz_r16_bs1_lr2.5e-5_100k"
+  checkpoint: "100000"
+
+dataset:
+  root: "/home/ubuntu/lz/tcb_pi05_pipeline/data/lerobot_v3/single_arm_joint_target_state8_smooth_gripper"
+  repo_id: "local/tcb710_hdf5_joint_target_dual_d435_30hz_state8_smooth_gripper"
+
+runtime:
+  device: "cuda"
+  control_hz: 30
+  steps: 2000
+  replan_steps: 8
+  max_policy_observation_age_sec: 0.5
+
+safety:
+  dry_run_first: true
+  arm_test_before_gripper: true
+  max_joint_delta_deg: "none"
+  joint_target_smoothing_alpha: 1.0
+  max_published_joint_step_deg: 0
+  joint_target_deadband_deg: 0
+  max_consecutive_rejections: 3
+  close_confirm_plans: 1
+  open_confirm_plans: 1
+  min_close_hold_steps: 0
+  min_open_hold_steps: 0
+  gripper_vote_steps: 1
+  gripper_vote_ratio: 1.0
+  disable_close_height_gate: true
+  stop_after_release_steps: 150
+  require_driver_only: true

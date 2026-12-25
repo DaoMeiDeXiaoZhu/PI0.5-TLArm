@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Experimental collision-geometry companion to dual_tcb705.urdf.
+  Joint origins, axes, limits and TCP frames intentionally match the proven
+  kinematics-only model.  This file is not the default runtime model yet.
+-->
+<robot name="dual_tcb705_collision">
+  <link name="base_link" />
+
+  <link name="right_tl_robot_link0"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link0.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link0.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link1"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link1.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link1.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link2"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link2.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link2.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link3"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link3.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link3.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link4"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link4.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link4.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link5"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link5.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link5.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link6"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link6.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link6.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link7"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link7.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link7.STL" /></geometry></collision></link>
+  <link name="right_tl_robot_link_end" />
+
+  <joint name="right_tl_robot_joint0" type="fixed">
+    <origin xyz="0.12905 -0.02 1.4316" rpy="1.5708 -1.5708 0" />
+    <parent link="base_link" /><child link="right_tl_robot_link0" />
+  </joint>
+  <joint name="right_tl_robot_joint1" type="revolute">
+    <origin xyz="0 0 0.11455" rpy="0 0 0" />
+    <parent link="right_tl_robot_link0" /><child link="right_tl_robot_link1" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint2" type="revolute">
+    <origin xyz="0 0.00715 0.12725" rpy="-1.5708 0 0" />
+    <parent link="right_tl_robot_link1" /><child link="right_tl_robot_link2" />
+    <axis xyz="0 0 1" /><limit lower="-2.4086" upper="2.4086" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint3" type="revolute">
+    <origin xyz="0 -0.14065 -0.00735" rpy="1.5708 0 0" />
+    <parent link="right_tl_robot_link2" /><child link="right_tl_robot_link3" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint4" type="revolute">
+    <origin xyz="0 -0.00815 0.12915" rpy="1.5708 1.5708 0" />
+    <parent link="right_tl_robot_link3" /><child link="right_tl_robot_link4" />
+    <axis xyz="0 0 -1" /><limit lower="-4.0666" upper="0.9250" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint5" type="revolute">
+    <origin xyz="0 0.13665 -0.00835" rpy="-1.5708 0 0" />
+    <parent link="right_tl_robot_link4" /><child link="right_tl_robot_link5" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint6" type="revolute">
+    <origin xyz="0 0.00365 0.09315" rpy="-1.5708 1.5708 0" />
+    <parent link="right_tl_robot_link5" /><child link="right_tl_robot_link6" />
+    <axis xyz="0 0 1" /><limit lower="-3.8921" upper="0.7505" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint7" type="revolute">
+    <origin xyz="0 -0.09515 -0.00385" rpy="1.5708 0 0" />
+    <parent link="right_tl_robot_link6" /><child link="right_tl_robot_link7" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="right_tl_robot_joint_end" type="fixed">
+    <origin xyz="-0.000446986 0.000199019 0.057674892" rpy="0 0 -3.141592654" />
+    <parent link="right_tl_robot_link7" /><child link="right_tl_robot_link_end" />
+  </joint>
+
+  <link name="left_tl_robot_link0"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link0.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link0.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link1"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link1.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link1.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link2"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link2.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link2.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link3"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link3.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link3.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link4"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link4.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link4.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link5"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link5.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link5.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link6"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link6.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link6.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link7"><visual><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link7.STL" /></geometry></visual><collision><geometry><mesh filename="/home/ubuntu/lz/spacemouse_ros2/tl_robot_description/meshes/TCB705_05N/tl_robot_link7.STL" /></geometry></collision></link>
+  <link name="left_tl_robot_link_end" />
+
+  <joint name="left_tl_robot_joint0" type="fixed">
+    <origin xyz="0.12905 0.02 1.4316" rpy="-1.5708 -1.5708 0" />
+    <parent link="base_link" /><child link="left_tl_robot_link0" />
+  </joint>
+  <joint name="left_tl_robot_joint1" type="revolute">
+    <origin xyz="0 0 0.11455" rpy="0 0 0" />
+    <parent link="left_tl_robot_link0" /><child link="left_tl_robot_link1" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint2" type="revolute">
+    <origin xyz="0 0.00715 0.12725" rpy="-1.5708 0 0" />
+    <parent link="left_tl_robot_link1" /><child link="left_tl_robot_link2" />
+    <axis xyz="0 0 1" /><limit lower="-2.4086" upper="2.4086" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint3" type="revolute">
+    <origin xyz="0 -0.14065 -0.00735" rpy="1.5708 0 0" />
+    <parent link="left_tl_robot_link2" /><child link="left_tl_robot_link3" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint4" type="revolute">
+    <origin xyz="0 -0.00815 0.12915" rpy="1.5708 1.5708 0" />
+    <parent link="left_tl_robot_link3" /><child link="left_tl_robot_link4" />
+    <axis xyz="0 0 -1" /><limit lower="-4.0666" upper="0.9250" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint5" type="revolute">
+    <origin xyz="0 0.13665 -0.00835" rpy="-1.5708 0 0" />
+    <parent link="left_tl_robot_link4" /><child link="left_tl_robot_link5" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint6" type="revolute">
+    <origin xyz="0 0.00365 0.09315" rpy="-1.5708 1.5708 0" />
+    <parent link="left_tl_robot_link5" /><child link="left_tl_robot_link6" />
+    <axis xyz="0 0 1" /><limit lower="-3.8921" upper="0.7505" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint7" type="revolute">
+    <origin xyz="0 -0.09515 -0.00385" rpy="1.5708 0 0" />
+    <parent link="left_tl_robot_link6" /><child link="left_tl_robot_link7" />
+    <axis xyz="0 0 1" /><limit lower="-3.1416" upper="3.1416" effort="10" velocity="10" />
+  </joint>
+  <joint name="left_tl_robot_joint_end" type="fixed">
+    <origin xyz="-0.000446986 0.000199019 0.057674892" rpy="0 0 -3.141592654" />
+    <parent link="left_tl_robot_link7" /><child link="left_tl_robot_link_end" />
+  </joint>
+</robot>
